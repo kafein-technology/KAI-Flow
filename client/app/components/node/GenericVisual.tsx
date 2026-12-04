@@ -121,6 +121,7 @@ function GenericVisual({
 }: GenericVisualProps) {
   const colorStops = getNodeColorStops(data);
   const gradientStyle = getNodeGradientStyle(colorStops);
+  const hasWhiteBackground = !!colorStops?.length && colorStops.every(stop => stop === "white");
 
   const getGlowColor = () => {
     return "";
@@ -249,12 +250,12 @@ function GenericVisual({
       {/* Ana ikon */}
       <div className="relative z-10 mb-2">
         <div className="relative">
-          <Icon className="w-8 h-8 text-white" />
+          <Icon className={`w-8 h-8 ${hasWhiteBackground ? "text-black brightness-0" : "text-white"}`} />
         </div>
       </div>
 
       {/* Node başlığı */}
-      <div className="text-white text-xs font-semibold text-center z-10 px-2">
+      <div className={`text-xs font-semibold text-center z-10 px-2 ${hasWhiteBackground ? "text-black" : "text-white"}`}>
         {data?.display_name ||
           data?.displayName ||
           data?.name ||

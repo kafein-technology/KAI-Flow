@@ -97,6 +97,8 @@ export function getNodeTypeIconPath(nodeType: string): string {
         SQLiteTool: "icons/sqlite.svg",
 
         // Web & APIs
+        GitHub: "icons/github.svg",
+        GitHubTool: "icons/github.svg",
         TavilySearch: "icons/tavily-nonbrand.svg",
         ScraplingTool: "icons/scrapling.svg",
         WebScraper: "icons/pickaxe.svg",
