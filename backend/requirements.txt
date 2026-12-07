@@ -67,6 +67,8 @@ python-dotenv==1.2.3
 # HTTP Client
 httpx==0.28.1
 httpx-sse==0.4.3
+mcp==2.3.0
+jsonschema==4.25.1
 httpcore==1.0.9
 requests==2.34.2
 requests-oauthlib==2.0.0
@@ -206,4 +208,5 @@ cachetools==7.1.8
 confluent-kafka==2.15.0
 deepteam==1.0.9
 deepeval==4.2.1
+sentry-sdk==2.58.0
 json-repair==0.63.4

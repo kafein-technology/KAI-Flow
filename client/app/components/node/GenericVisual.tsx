@@ -14,7 +14,11 @@ import { getExecutionStatusStyle, PendingWormRing } from "~/lib/nodeStatusUtils"
 function resolveNodeColorToken(token: string): string | null {
   if (!token?.trim()) return null;
 
-  const normalized = token.replace(/^(from|to)-/, "").trim();
+  // Imported workflows can retain legacy violet-family metadata even after
+  // their node definitions have moved to the current blue palette.
+  const normalized = token.replace(/^(from|to)-/, "").trim()
+    .replace(/^(purple|violet|fuchsia|indigo)-/, "blue-")
+    .replace(/^pink-/, "cyan-");
 
   // If it's already a valid hex color, CSS function, or CSS variable
   if (
@@ -50,13 +54,13 @@ function resolveNodeColorToken(token: string): string | null {
 function getNodeGradientStyle(
   colorStops?: string[]
 ): CSSProperties | undefined {
-  const stops = (colorStops && colorStops.length > 0) ? colorStops : ["blue-500", "indigo-600"];
+  const stops = (colorStops && colorStops.length > 0) ? colorStops : ["blue-500", "sky-600"];
 
   const from = resolveNodeColorToken(stops[0]);
   const to = resolveNodeColorToken(stops[1] ?? stops[0]);
   if (!from || !to) {
     return {
-      backgroundImage: `linear-gradient(to bottom right, var(--color-blue-500), var(--color-indigo-600))`,
+      backgroundImage: `linear-gradient(to bottom right, var(--color-blue-500), var(--color-sky-600))`,
     };
   }
 
@@ -117,6 +121,7 @@ function GenericVisual({
 }: GenericVisualProps) {
   const colorStops = getNodeColorStops(data);
   const gradientStyle = getNodeGradientStyle(colorStops);
+  const hasWhiteBackground = !!colorStops?.length && colorStops.every(stop => stop === "white");
 
   const getGlowColor = () => {
     return "";
@@ -245,12 +250,12 @@ function GenericVisual({
       {/* Ana ikon */}
       <div className="relative z-10 mb-2">
         <div className="relative">
-          <Icon className="w-8 h-8 text-white" />
+          <Icon className={`w-8 h-8 ${hasWhiteBackground ? "text-black brightness-0" : "text-white"}`} />
         </div>
       </div>
 
       {/* Node başlığı */}
-      <div className="text-white text-xs font-semibold text-center z-10 px-2">
+      <div className={`text-xs font-semibold text-center z-10 px-2 ${hasWhiteBackground ? "text-black" : "text-white"}`}>
         {data?.display_name ||
           data?.displayName ||
           data?.name ||

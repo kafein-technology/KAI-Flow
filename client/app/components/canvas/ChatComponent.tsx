@@ -67,6 +67,7 @@ export default function ChatComponent({
 }: ChatComponentProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [pendingEditedMessageId, setPendingEditedMessageId] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const {
@@ -81,8 +82,6 @@ export default function ChatComponent({
     fetchWorkflowBuilderChats,
     fetchBuilderChatMessages,
     addBuilderMessage,
-    updateMessage,
-    removeMessage,
     sendEditedMessage
   } = useChatStore();
 
@@ -311,28 +310,21 @@ export default function ChatComponent({
   };
 
   const handleSaveEdit = async (messageId: string, newContent: string) => {
-    if (activeChatflowId) {
-      const message = chatHistory.find((msg) => msg.id === messageId);
-      if (message) {
-        setEditingMessageId(null);
-        const updatedMessage = { ...message, content: newContent };
-        updateMessage(activeChatflowId, updatedMessage);
-        const messageIndex = chatHistory.findIndex((msg) => msg.id === messageId);
-        const messagesToRemove = chatHistory
-          .slice(messageIndex + 1)
-          .filter((msg) => msg.role === "assistant" || msg.role === "error")
-          .map((msg) => msg.id);
-        messagesToRemove.forEach((id) => {
-          removeMessage(activeChatflowId!, id);
-        });
-        if (currentWorkflow && flowData) {
-          try {
-            await sendEditedMessage(flowData, newContent, activeChatflowId, currentWorkflow.id);
-          } catch (error) {
-            console.error("Error sending updated message:", error);
-          }
-        }
-      }
+    if (!activeChatflowId || !currentWorkflow || !flowData || chatThinking ||
+        !newContent.trim()) return;
+    const message = chatHistory.find((msg) => msg.id === messageId && msg.role === "user");
+    if (!message) return;
+    if (message.content === newContent) {
+      setEditingMessageId(null);
+      return;
+    }
+
+    setEditingMessageId(null);
+    setPendingEditedMessageId(messageId);
+    try {
+      await sendEditedMessage(flowData, newContent, activeChatflowId, currentWorkflow.id, messageId);
+    } finally {
+      setPendingEditedMessageId(null);
     }
   };
 
@@ -340,24 +332,26 @@ export default function ChatComponent({
     setEditingMessageId(null);
   };
 
-  const handleDeleteMessage = (messageId: string) => {
-    if (activeChatflowId) {
-      const message = chatHistory.find((msg) => msg.id === messageId);
-      if (message) {
-        removeMessage(activeChatflowId, messageId);
-        if (message.role === "user") {
-          const messageIndex = chatHistory.findIndex((msg) => msg.id === messageId);
-          const messagesToRemove = chatHistory
-            .slice(messageIndex + 1)
-            .filter((msg) => msg.role === "assistant" || msg.role === "error")
-            .map((msg) => msg.id);
-          messagesToRemove.forEach((id) => {
-            removeMessage(activeChatflowId!, id);
-          });
-        }
+  const showEditedPending = chatThinking && pendingEditedMessageId !== null &&
+    chatHistory.some((msg) => msg.id === pendingEditedMessageId);
+  const visibleChatHistory = React.useMemo(() => {
+    const sorted = [...chatHistory].sort((a, b) => {
+      const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return timeA - timeB;
+    });
+    if (!showEditedPending) return sorted;
+
+    let hideOldResponse = false;
+    return sorted.filter((msg) => {
+      if (msg.id === pendingEditedMessageId) {
+        hideOldResponse = true;
+        return true;
       }
-    }
-  };
+      if (msg.role === "user") hideOldResponse = false;
+      return !hideOldResponse;
+    });
+  }, [chatHistory, pendingEditedMessageId, showEditedPending]);
 
   // ─── Builder Handlers ───
   const canvasHasWorkflow = currentNodes.length > 0;
@@ -486,7 +480,7 @@ export default function ChatComponent({
   return (
     <div
       style={style}
-      className={`fixed bottom-20 right-4 bg-[#18181A] rounded-xl shadow-2xl flex flex-col z-50 animate-slide-up border border-gray-700 transition-[opacity,transform,width,height] duration-200 ${isExpanded
+        className={`fixed bottom-20 right-4 bg-[var(--kai-chat-shell-bg)] rounded-xl shadow-2xl flex flex-col z-50 animate-slide-up border border-gray-700 transition-[opacity,transform,width,height] duration-200 ${isExpanded
           ? "w-[calc(100vw-2rem)] h-[calc(100vh-6rem)] left-4"
           : "w-148 h-[600px]"
         }`}
@@ -624,12 +618,13 @@ export default function ChatComponent({
 
       {/* ─── Settings Popover (Builder Mode) ─── */}
       {mode === "builder" && showSettings && (
-        <div className="px-4 py-3 border-b border-gray-700 bg-gray-800/50 space-y-3 animate-in">
+        <div className="space-y-3 border-b border-[var(--kai-border-soft)] bg-[var(--kai-surface-dialog)] px-4 py-3 animate-in">
           <div>
-            <label className="block text-xs text-gray-400 mb-1.5">
+            <label className="mb-1.5 block text-xs font-medium text-zinc-300">
               AI Provider Credential <span className="text-red-400">*</span>
             </label>
             <CredentialSelector
+              appearance="dark"
               value={selectedCredentialId}
               onChange={(credentialId) => setSelectedCredentialId(credentialId)}
               placeholder="Select a Credential..."
@@ -639,7 +634,7 @@ export default function ChatComponent({
           </div>
 
           {/* Advanced Settings Expander */}
-          <div className="border-t border-gray-700/50 pt-2">
+          <div className="border-t border-[var(--kai-border-soft)] pt-2">
             <button
               type="button"
               onClick={() => setShowAdvanced(!showAdvanced)}
@@ -682,7 +677,7 @@ export default function ChatComponent({
       )}
 
       {showHistoryView ? (
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 flex flex-col bg-[#141416]">
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 flex flex-col bg-[var(--kai-chat-body-bg)]">
           {/* Start New Conversation Card */}
           <button
             onClick={() => handleSelectChat("")}
@@ -761,7 +756,7 @@ export default function ChatComponent({
                     {/* Delete Button */}
                     <button
                       onClick={(e) => handleDeleteChat(item.chatflowId, e)}
-                      className="absolute right-2 top-2 p-1 rounded hover:bg-red-500/10 text-gray-600 hover:text-red-400 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all duration-150"
+                      className="kai-delete-trigger absolute right-2 top-2 rounded p-1.5 opacity-70 transition-opacity group-hover:opacity-100 focus:opacity-100"
                       title="Delete conversation"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -823,27 +818,24 @@ export default function ChatComponent({
 
             {/* Chat Messages */}
             {mode === "chat" &&
-              [...chatHistory]
-                .sort((a, b) => {
-                  const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
-                  const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
-                  return timeA - timeB;
-                })
-                .map((msg, i) => (
+              visibleChatHistory.map((msg, i) => (
+                <React.Fragment key={msg.id || i}>
                   <ChatBubble
-                    key={msg.id || i}
                     from={msg.role === "user" ? "user" : "assistant"}
                     message={msg.content}
                     userInitial={msg.role === "user" ? "U" : undefined}
                     isError={msg.source_documents === "workflow_error" || msg.role === "error"}
                     messageId={msg.id}
-                    onEdit={handleEditMessage}
-                    onDelete={handleDeleteMessage}
+                    onEdit={chatThinking ? undefined : handleEditMessage}
                     isEditing={editingMessageId === msg.id}
                     onSaveEdit={handleSaveEdit}
                     onCancelEdit={handleCancelEdit}
                   />
-                ))}
+                  {showEditedPending && msg.id === pendingEditedMessageId && (
+                    <ChatBubble from="assistant" message="" loading />
+                  )}
+                </React.Fragment>
+              ))}
 
             {/* Loading indicators */}
             {mode === "builder" && builderLoading && (
@@ -854,7 +846,7 @@ export default function ChatComponent({
                 isBuilder={true}
               />
             )}
-            {mode === "chat" && chatThinking && (
+            {mode === "chat" && chatThinking && !showEditedPending && (
               <ChatBubble from="assistant" message="" loading />
             )}
 

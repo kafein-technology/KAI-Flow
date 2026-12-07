@@ -1,6 +1,6 @@
-import { Field } from "formik";
 import type { NodeProperty } from "../types";
 import { FieldLabel, getFieldHelpText } from "./FieldLabel";
+import { VariableAutocompleteField } from "./VariableAutocompleteField";
 
 interface NodeTextProps {
   property: NodeProperty;
@@ -34,10 +34,9 @@ export const NodeText = ({ property, values }: NodeTextProps) => {
         label={property.displayName}
         helpText={getFieldHelpText(property)}
       />
-      <Field
-        type="text"
+      <VariableAutocompleteField
         name={property.name}
-        className="input input-bordered w-full bg-[#10182c] text-white text-sm rounded-lg px-4 py-3 border border-slate-600 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/20"
+        className="kai-node-field-control px-4 py-3"
         placeholder={property.placeholder}
       />
     </div>

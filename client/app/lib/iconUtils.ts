@@ -97,10 +97,14 @@ export function getNodeTypeIconPath(nodeType: string): string {
         SQLiteTool: "icons/sqlite.svg",
 
         // Web & APIs
+        GitHub: "icons/github.svg",
+        GitHubTool: "icons/github.svg",
         TavilySearch: "icons/tavily-nonbrand.svg",
         ScraplingTool: "icons/scrapling.svg",
         WebScraper: "icons/pickaxe.svg",
         HttpRequest: "icons/globe.svg",
+        McpClient: "icons/mcp.svg",
+        McpClientTool: "icons/mcp.svg",
         WebhookTrigger: "icons/webhook.svg",
         ErrorTrigger: "icons/error_trigger.svg",
         ErrorTriggerNode: "icons/error_trigger.svg",
@@ -121,10 +125,12 @@ export function getNodeTypeIconPath(nodeType: string): string {
         OpenAICompatibleNode: "icons/openai.svg",
         OpenAIChat: "icons/openai.svg",
         OpenAIEmbeddings: "icons/openai.svg",
+        DecisionModelNode: "icons/decision.svg",
 
         // Processing Nodes
         CodeNode: "icons/code.svg",
         ConditionNode: "icons/condition.svg",
+
 
         // Security Nodes
         LLMRedTeam: "icons/red_teaming_menu.svg",

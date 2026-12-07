@@ -11,6 +11,7 @@ from app.models.chat import ChatMessage
 from app.schemas.chat import ChatMessageCreate, ChatMessageUpdate
 from app.core.encryption import encrypt_data, decrypt_data
 from app.core.engine import get_engine
+from app.services.variable_service import VariableService
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,7 @@ class ChatService:
         self._workflow_built = False
         self._last_workflow_id = None
     
-    async def _execute_workflow(self, user_input: str, chatflow_id: UUID, workflow_id: UUID = None) -> str:
+    async def _execute_workflow(self, user_input: str, chatflow_id: UUID, workflow_id: UUID = None, user_id: UUID = None) -> str:
 
         try:
             logger.info("Starting workflow execution", extra={
@@ -33,7 +34,7 @@ class ChatService:
             
             # Get workflow - either from database or use default
             if workflow_id:
-                workflow_data = await self._get_workflow_by_id(workflow_id)
+                workflow_data = await self._get_workflow_by_id(workflow_id, user_id)
                 if not workflow_data:
                     logger.warning(f"Workflow {workflow_id} not found, falling back to default")
                     workflow_data = await self._get_default_workflow()
@@ -55,20 +56,25 @@ class ChatService:
             
             user_context = {
                 "session_id": session_id,
-                "user_id": user_id if user_id else str(chatflow_id),
-                "workflow_id": str(workflow_id) if workflow_id else workflow_data.get("id", "default")
+                "user_id": str(user_id) if user_id else str(chatflow_id),
+                "workflow_id": workflow_data.get("id", "default")
             }
             
             # Build workflow only if needed (different workflow or not built yet)
-            current_workflow_id = str(workflow_id) if workflow_id else workflow_data.get("id", "default")
+            current_workflow_id = workflow_data.get("id", "default")
             if not self._workflow_built or self._last_workflow_id != current_workflow_id:
                 self.engine.build(workflow_data, user_context=user_context)
                 self._workflow_built = True
                 self._last_workflow_id = current_workflow_id
             
             # Execute workflow using the engine
+            scoped_workflow_id = workflow_id if workflow_id and workflow_data.get("id") == str(workflow_id) else None
+            runtime_variables = (
+                await VariableService().get_runtime_values(self.db, user_id, scoped_workflow_id)
+                if user_id else {}
+            )
             execution_result = await self.engine.execute(
-                inputs={"input": user_input},
+                inputs={"input": user_input, "vars": runtime_variables},
                 stream=False,
                 user_context=user_context
             )
@@ -146,14 +152,15 @@ class ChatService:
             })
             return f"I encountered an error while processing your request: {str(e)}"
     
-    async def _get_workflow_by_id(self, workflow_id: UUID) -> Optional[Dict[str, Any]]:
+    async def _get_workflow_by_id(self, workflow_id: UUID, user_id: UUID = None) -> Optional[Dict[str, Any]]:
 
         try:
             from app.models.workflow import Workflow
             
-            result = await self.db.execute(
-                select(Workflow).filter(Workflow.id == workflow_id)
-            )
+            query = select(Workflow).filter(Workflow.id == workflow_id)
+            if user_id:
+                query = query.where(or_(Workflow.user_id == user_id, Workflow.is_public.is_(True)))
+            result = await self.db.execute(query)
             workflow = result.scalars().first()
             
             if workflow and workflow.flow_data:
@@ -322,14 +329,54 @@ class ChatService:
                 select(ChatMessage).filter(
                     ChatMessage.chatflow_id == chatflow_id,
                     ChatMessage.user_id == user_id
-                )
+                ).order_by(ChatMessage.created_at, ChatMessage.id)
             )
         else:
             result = await self.db.execute(
-                select(ChatMessage).filter(ChatMessage.chatflow_id == chatflow_id)
+                select(ChatMessage).filter(ChatMessage.chatflow_id == chatflow_id).order_by(ChatMessage.created_at, ChatMessage.id)
             )
         messages = result.scalars().all()
         return [self._prepare_message_response(msg) for msg in messages]
+
+    async def edit_user_message(
+        self,
+        chat_message_id: UUID,
+        chatflow_id: UUID,
+        user_id: UUID,
+        content: str,
+        workflow_id: UUID = None,
+    ) -> bool:
+        """Replace one prompt and truncate the obsolete continuation in the same chat."""
+        if not content.strip():
+            raise ValueError("Edited message cannot be empty")
+
+        message_query = select(ChatMessage).filter(
+            ChatMessage.id == chat_message_id,
+            ChatMessage.chatflow_id == chatflow_id,
+            ChatMessage.user_id == user_id,
+            ChatMessage.role == "user",
+        )
+        if workflow_id is not None:
+            message_query = message_query.filter(ChatMessage.workflow_id == workflow_id)
+        result = await self.db.execute(message_query)
+        message = result.scalars().first()
+        if message is None:
+            return False
+
+        history_query = select(ChatMessage.id).filter(
+            ChatMessage.chatflow_id == chatflow_id,
+            ChatMessage.user_id == user_id,
+        )
+        history_ids = list((await self.db.execute(
+            history_query.order_by(ChatMessage.created_at, ChatMessage.id)
+        )).scalars().all())
+        later_ids = history_ids[history_ids.index(message.id) + 1:]
+        if later_ids:
+            await self.db.execute(delete(ChatMessage).where(ChatMessage.id.in_(later_ids)))
+
+        message.content = self._encrypt_content(content)
+        await self.db.commit()
+        return True
 
     async def update_chat_message(self, chat_message_id: UUID, chat_message_update: ChatMessageUpdate, user_id: UUID = None) -> list[ChatMessage]:
         if user_id:
@@ -346,47 +393,23 @@ class ChatService:
         if not db_chat_message:
             return None
 
-        # If the message is not from a user, just update it simply and return the full chat.
-        if db_chat_message.role != 'user':
-            update_data = chat_message_update.dict(exclude_unset=True)
+        if db_chat_message.role == 'user' and chat_message_update.content is not None:
+            await self.edit_user_message(
+                chat_message_id,
+                db_chat_message.chatflow_id,
+                db_chat_message.user_id,
+                chat_message_update.content,
+                db_chat_message.workflow_id,
+            )
+        else:
+            update_data = chat_message_update.model_dump(exclude_unset=True)
             for key, value in update_data.items():
                 if key == 'content' and value is not None:
                     setattr(db_chat_message, key, self._encrypt_content(value))
                 else:
                     setattr(db_chat_message, key, value)
-                    await self.db.commit()
+            await self.db.commit()
         return await self.get_chat_messages(db_chat_message.chatflow_id, user_id)
-
-        # --- Logic for cascading update on a user message ---
-        chatflow_id = db_chat_message.chatflow_id
-        original_timestamp = db_chat_message.created_at
-
-        # 1. Delete all subsequent messages in the same conversation
-        delete_stmt = delete(ChatMessage).where(
-            ChatMessage.chatflow_id == chatflow_id,
-            ChatMessage.created_at > original_timestamp
-        )
-        await self.db.execute(delete_stmt)
-
-        # 2. Update the user's message content
-        new_content = chat_message_update.content
-        if new_content is not None:
-            db_chat_message.content = self._encrypt_content(new_content)
-
-        # 3. Regenerate a new response from the LLM using actual workflow
-        llm_response_content = await self._execute_workflow(new_content, chatflow_id)
-        encrypted_llm_content = self._encrypt_content(llm_response_content)
-        llm_message = ChatMessage(
-            role="assistant",
-            content=encrypted_llm_content,
-            chatflow_id=chatflow_id
-        )
-        self.db.add(llm_message)
-
-        await self.db.commit()
-
-        # 4. Return the new state of the conversation
-        return await self.get_chat_messages(chatflow_id, user_id)
 
     async def delete_chat_message(self, chat_message_id: UUID, user_id: UUID = None) -> bool:
         if user_id:
@@ -431,7 +454,7 @@ class ChatService:
             await self.db.execute(delete_stmt)
             await self.db.commit()
             return True
-        except Exception as e:
+        except Exception:
             await self.db.rollback()
             return False
 
@@ -450,7 +473,7 @@ class ChatService:
         await self.create_chat_message(user_message)
 
         # 3. Execute the actual workflow with the specified workflow_id
-        llm_response_content = await self._execute_workflow(user_input, chatflow_id, workflow_id)
+        llm_response_content = await self._execute_workflow(user_input, chatflow_id, workflow_id, user_id)
 
         # 4. Save LLM's response (create_chat_message will handle encryption)
         llm_message = ChatMessageCreate(
@@ -477,7 +500,7 @@ class ChatService:
         await self.create_chat_message(user_message)
 
         # 2. Execute the actual workflow with the specified workflow_id
-        llm_response_content = await self._execute_workflow(user_input, chatflow_id, workflow_id)
+        llm_response_content = await self._execute_workflow(user_input, chatflow_id, workflow_id, user_id)
 
         # 3. Save LLM's response (create_chat_message will handle encryption)
         llm_message = ChatMessageCreate(
@@ -490,4 +513,4 @@ class ChatService:
         await self.create_chat_message(llm_message)
         
         # 4. Return all messages for the chatflow
-        return await self.get_chat_messages(chatflow_id, user_id) 
+        return await self.get_chat_messages(chatflow_id, user_id)

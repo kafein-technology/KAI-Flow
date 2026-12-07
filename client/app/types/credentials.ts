@@ -32,6 +32,60 @@ export interface ServiceDefinition {
 
 export const SERVICE_DEFINITIONS: ServiceDefinition[] = [
   {
+    id: 'github',
+    name: 'GitHub',
+    description: 'Connect once with an access token, then select this credential in your nodes.',
+    icon: 'github.svg',
+    category: 'api',
+    color: 'from-slate-500 to-orange-600',
+    fields: [
+      {
+        name: 'access_token', label: 'Access Token', type: 'password', required: true,
+        description: 'Personal access token with access to the required repositories. Issue creation requires Issues: Read and write.',
+      },
+      {
+        name: 'server_url', label: 'Server URL (optional)', type: 'text', required: false,
+        placeholder: 'https://github.com',
+        description: 'Leave empty for GitHub.com. Private servers must be approved by your administrator.',
+      },
+    ],
+  },
+  {
+    id: 'decision_model',
+    name: 'Decision Model',
+    description: 'Connect to a structured decision endpoint.',
+    icon: 'decision.svg',
+    category: 'ai',
+    color: 'from-blue-500 to-cyan-600',
+    fields: [
+      {
+        name: 'endpoint_type', label: 'Endpoint', type: 'select', required: true,
+        default: 'custom',
+        options: [
+          { value: 'custom', label: 'Custom endpoint' },
+          { value: '/v1/systemone', label: '/v1/systemone' },
+          { value: '/api/alpha/decisions', label: '/api/alpha/decisions' },
+        ],
+        description: 'Custom endpoint uses Base URL exactly as entered. A preset appends its endpoint path.',
+      },
+      {
+        name: 'base_url', label: 'Base URL', type: 'text', required: true,
+        placeholder: 'https://your-server.example/your-decision-endpoint',
+        description: 'For Custom endpoint, enter the complete request URL. For a preset, enter the server address or full endpoint URL.',
+      },
+      {
+        name: 'api_key', label: 'API Key', type: 'password', required: false,
+        placeholder: 'Optional if your server does not require authentication',
+        description: 'Bearer token, if required by your server.',
+      },
+      {
+        name: 'model_name', label: 'Model', type: 'model-combobox', required: true,
+        placeholder: 'Select or type a decision model',
+        description: 'Enter a model ID for a custom endpoint. Preset endpoints can also load available models.',
+      },
+    ],
+  },
+  {
     id: 'openai',
     name: 'OpenAI',
     description: 'OpenAI API credentials for GPT models, embeddings, and more',
@@ -472,6 +526,45 @@ export const SERVICE_DEFINITIONS: ServiceDefinition[] = [
         dependsOn: { field: 'custom_scopes', values: [true] }
       }
     ]
+  },
+  {
+    id: 'mcp',
+    name: 'MCP Server',
+    description: 'Authentication for MCP Client and MCP Client Tool nodes',
+    icon: 'mcp.svg',
+    category: 'api',
+    color: 'from-teal-500 to-cyan-600',
+    fields: [
+      { name: 'authentication', label: 'Authentication', type: 'select', required: true, default: 'bearerAuth', options: [
+        { value: 'bearerAuth', label: 'Bearer Auth' },
+        { value: 'headerAuth', label: 'Header Auth' },
+        { value: 'multipleHeadersAuth', label: 'Multiple Headers Auth' },
+        { value: 'mcpOAuth2Api', label: 'MCP OAuth2 Access Token' },
+      ] },
+      { name: 'token', label: 'Bearer Token', type: 'password', required: true,
+        dependsOn: { field: 'authentication', values: ['bearerAuth'] } },
+      { name: 'header_name', label: 'Header Name', type: 'text', required: true,
+        dependsOn: { field: 'authentication', values: ['headerAuth'] } },
+      { name: 'header_value', label: 'Header Value', type: 'password', required: true,
+        dependsOn: { field: 'authentication', values: ['headerAuth'] } },
+      { name: 'headers_json', label: 'Headers (JSON)', type: 'textarea', required: true,
+        placeholder: '{"X-API-Key":"secret"}',
+        dependsOn: { field: 'authentication', values: ['multipleHeadersAuth'] } },
+      { name: 'access_token', label: 'OAuth2 Access Token', type: 'password', required: true,
+        description: 'Use a token obtained from your MCP server authorization flow.',
+        dependsOn: { field: 'authentication', values: ['mcpOAuth2Api'] } },
+      { name: 'allowed_domains', label: 'Allowed Domains', type: 'text', required: false,
+        placeholder: 'mcp.example.com, internal.example.com',
+        description: 'Optional comma-separated endpoint hosts this credential can authenticate.' },
+      { name: 'test_endpoint_url', label: 'Default MCP Endpoint URL', type: 'text', required: false,
+        placeholder: 'https://my-mcp-server.ai/mcp',
+        description: 'Used by Test Connection and prefilled in MCP nodes. Each node can override it.' },
+      { name: 'test_transport', label: 'Default Server Transport', type: 'select', required: false,
+        default: 'httpStreamable', options: [
+          { value: 'httpStreamable', label: 'HTTP Streamable' },
+          { value: 'sse', label: 'Server Sent Events' },
+        ], description: 'Used by Test Connection and prefilled in MCP nodes. Each node can override it.' },
+    ],
   },
   {
     id: 'basic_auth',

@@ -14,20 +14,21 @@ import {
   Download,
   Grid,
   List,
+  Zap,
 } from "lucide-react";
 import { prebuiltTemplates } from "~/data/prebuiltTemplates";
 import { useNavigate } from "react-router";
 import { useSnackbar } from "notistack";
 import DashboardSidebar from "~/components/dashboard/DashboardSidebar";
 import { useWorkflows } from "~/stores/workflows";
-import { usePinnedItems } from "~/stores/pinnedItems";
 import { timeAgo } from "~/lib/dateFormatter";
 import AuthGuard from "~/components/AuthGuard";
 import Loading from "~/components/Loading";
-import PinButton from "~/components/common/PinButton";
 import * as LucideIcons from "lucide-react";
 import { Box } from "lucide-react";
 import { resolveIconPath } from "~/lib/iconUtils";
+import { hydrateWorkflowGraph } from "~/lib/workflowHydration";
+import { useNodeStore } from "~/stores/nodes";
 
 function MarketplaceLayout() {
   const { enqueueSnackbar } = useSnackbar();
@@ -38,7 +39,6 @@ function MarketplaceLayout() {
     isLoading,
     error,
   } = useWorkflows();
-  const { getPinnedItems } = usePinnedItems();
   const navigate = useNavigate();
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -157,13 +157,13 @@ function MarketplaceLayout() {
     setDuplicating(id);
     try {
       await duplicateWorkflow(id);
-      enqueueSnackbar("Workflow başarıyla kopyalandı!", {
+      enqueueSnackbar("Workflow successfully copied!", {
         variant: "success",
         autoHideDuration: 3000,
       });
     } catch (e: any) {
       console.error("Duplicate error:", e);
-      enqueueSnackbar("Workflow kopyalanamadı!", {
+      enqueueSnackbar("Workflow could not be copied!", {
         variant: "error",
         autoHideDuration: 4000,
       });
@@ -179,6 +179,12 @@ function MarketplaceLayout() {
     if (!tpl) return;
 
     try {
+      await useNodeStore.getState().ensureNodesReady();
+      const nodeStore = useNodeStore.getState();
+      hydrateWorkflowGraph(tpl.flow_data, [
+        ...nodeStore.nodes,
+        ...nodeStore.customNodes,
+      ]);
       const created = await useWorkflows.getState().createWorkflow({
         name: tpl.name,
         description: tpl.description,
@@ -187,7 +193,7 @@ function MarketplaceLayout() {
       enqueueSnackbar("Template workflow created!", { variant: "success" });
       navigate(`/canvas?workflow=${created.id}`);
     } catch (e: any) {
-      enqueueSnackbar("Failed to create template workflow", {
+      enqueueSnackbar(e instanceof Error ? e.message : "Failed to create template workflow", {
         variant: "error",
       });
     }
@@ -236,7 +242,7 @@ function MarketplaceLayout() {
                   <div className="flex items-center gap-4 mt-1 text-sm text-gray-500">
                     <span className="flex items-center gap-1">
                       <TrendingUp className="w-4 h-4" />
-                      {publicWorkflows.length} workflows available
+                      {publicWorkflows.length + prebuiltTemplates.length} items available
                     </span>
                     <span className="flex items-center gap-1">
                       <Users className="w-4 h-4" />
@@ -360,8 +366,9 @@ function MarketplaceLayout() {
                       <Star className="w-4 h-4 text-white" />
                     </div>
                     <div>
-                      <h2 className="text-2xl font-bold text-gray-900">
-                        ⚡ Quick Start Templates
+                      <h2 className="flex items-center gap-2 text-2xl font-bold text-gray-900">
+                        <Zap className="h-5 w-5 text-[var(--kai-accent-text)]" />
+                        Quick Start Templates
                       </h2>
                       <p className="text-sm text-gray-600">
                         Ready-to-use templates to get you started instantly
@@ -415,7 +422,7 @@ function MarketplaceLayout() {
 
                           {/* Action Button */}
                           <button
-                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                            className="kai-secondary-action w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors"
                             onClick={() => handleUseTemplate(tpl.id)}
                           >
                             <Download className="w-4 h-4" />
@@ -461,7 +468,7 @@ function MarketplaceLayout() {
                         {/* Action */}
                         <div className="flex-shrink-0">
                           <button
-                            className="flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                            className="kai-secondary-action flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-xl transition-colors"
                             onClick={() => handleUseTemplate(tpl.id)}
                           >
                             <Download className="w-4 h-4" />
@@ -472,76 +479,19 @@ function MarketplaceLayout() {
                     ))}
                   </div>
                 )}
-            </div>
-          )}
-
-            {/* Pinned Workflows Section */}
-            {(() => {
-              const pinnedWorkflows = getPinnedItems("workflow");
-              if (pinnedWorkflows.length > 0) {
-                return (
-                  <div className="mb-6">
-                    <div className="flex items-center gap-2 mb-4">
-                      <span className="text-lg font-semibold text-gray-900">
-                        Your Pinned Workflows
-                      </span>
-                      <span className="px-2 py-1 text-xs font-medium bg-red-100 text-red-700 rounded-full">
-                        {pinnedWorkflows.length}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                      {pinnedWorkflows.map((wf) => (
-                        <div
-                          key={wf.id}
-                          className="bg-gradient-to-br from-red-50 to-pink-50 border-2 border-red-200 rounded-2xl p-6 hover:shadow-lg transition-all duration-300"
-                        >
-                          <div className="flex justify-between mb-4">
-                            <h3 className="text-lg font-semibold text-gray-900">
-                              {wf.title}
-                            </h3>
-                            <PinButton
-                              id={wf.id}
-                              type="workflow"
-                              title={wf.title}
-                              description={wf.description}
-                              metadata={wf.metadata}
-                              size="sm"
-                              variant="minimal"
-                            />
-                          </div>
-                          <p className="text-gray-600 text-sm mb-4">
-                            {wf.description || "No description available"}
-                          </p>
-                          <div className="text-xs text-gray-500 space-y-1 mb-4">
-                            <div>
-                              <strong>Pinned:</strong> {timeAgo(wf.pinnedAt)}
-                            </div>
-                          </div>
-                          <div className="flex justify-end pt-4 border-t border-red-100">
-                            <button className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-red-600 to-pink-600 text-white rounded-xl hover:from-red-700 hover:to-pink-700">
-                              <Copy className="w-4 h-4" />
-                              Copy Workflow
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              }
-              return null;
-            })()}
+              </div>
+            )}
 
             {/* Public Workflows Section */}
             <div className="mb-10">
               <div className="flex items-center justify-between mb-6">
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 bg-[#2563EB] rounded-lg flex items-center justify-center">
+                  <div className="w-8 h-8 bg-[var(--kai-accent)] rounded-lg flex items-center justify-center">
                     <Users className="w-4 h-4 text-white" />
                   </div>
                   <div>
                     <h2 className="text-2xl font-bold text-gray-900">
-                      🌟 Community Workflows
+                      Community Workflows
                     </h2>
                     <p className="text-sm text-gray-600">
                       Workflows shared by our amazing community
@@ -600,18 +550,6 @@ function MarketplaceLayout() {
                                   </span>
                                 </div>
                               </div>
-                              <PinButton
-                                id={wf.id}
-                                type="workflow"
-                                title={wf.name}
-                                description={wf.description}
-                                metadata={{
-                                  status: "Active",
-                                  lastActivity: wf.created_at,
-                                }}
-                                size="sm"
-                                variant="minimal"
-                              />
                             </div>
 
                             {/* Content */}
@@ -638,7 +576,7 @@ function MarketplaceLayout() {
 
                             {/* Action Button */}
                             <button
-                              className="mt-auto w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              className="kai-secondary-action mt-auto w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               onClick={() => handleDuplicate(wf.id)}
                               disabled={duplicating === wf.id}
                             >
@@ -679,18 +617,6 @@ function MarketplaceLayout() {
                                   Active
                                 </span>
                               </div>
-                              <PinButton
-                                id={wf.id}
-                                type="workflow"
-                                title={wf.name}
-                                description={wf.description}
-                                metadata={{
-                                  status: "Active",
-                                  lastActivity: wf.created_at,
-                                }}
-                                size="sm"
-                                variant="minimal"
-                              />
                             </div>
                             <p className="text-sm text-gray-600 mb-3 line-clamp-2">
                               {wf.description || "No description available"}
@@ -712,7 +638,7 @@ function MarketplaceLayout() {
                           {/* Action */}
                           <div className="flex-shrink-0">
                             <button
-                              className="flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              className="kai-secondary-action flex items-center gap-2 px-6 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               onClick={() => handleDuplicate(wf.id)}
                               disabled={duplicating === wf.id}
                             >

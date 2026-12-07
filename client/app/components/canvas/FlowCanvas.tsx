@@ -20,6 +20,13 @@ import {
 import { useSnackbar } from "notistack";
 import { useWorkflows } from "~/stores/workflows";
 import { useNodes } from "~/stores/nodes";
+import WorkflowService from "~/services/workflows";
+import { hydrateWorkflowGraph } from "~/lib/workflowHydration";
+import {
+  cancelPendingExecutionEdges,
+  markActiveExecutionEdges,
+  mergeReportedEdgeStatuses,
+} from "~/lib/executionStatus";
 import { useExecutionsStore } from "~/stores/executions";
 import { useSmartSuggestions } from "~/stores/smartSuggestions";
 import StartNode from "../node/StartNode";
@@ -35,9 +42,9 @@ import type {
   WebhookStreamEvent,
 } from "~/types/api";
 
-type NodeStatus = "success" | "failed" | "pending";
+type NodeStatus = "success" | "failed" | "pending" | "unknown" | "cancelled";
 
-import { Loader, Plus, BookOpen, ZoomIn, ZoomOut, Maximize, Terminal } from "lucide-react";
+import { Plus, BookOpen, ZoomIn, ZoomOut, Maximize, Terminal } from "lucide-react";
 import ChatComponent from "./ChatComponent";
 import ErrorDisplayComponent from "./ErrorDisplayComponent";
 import ReactFlowCanvas from "./ReactFlowCanvas";
@@ -89,15 +96,22 @@ const normalizeFlowDataForComparison = (flowData: WorkflowData | undefined): str
   if (!flowData) return stableStringify({ nodes: [], edges: [] });
 
   // Normalize nodes - only include properties that matter for saving
-  const normalizedNodes = (flowData.nodes || []).map(node => ({
-    id: node.id,
-    type: node.type,
-    position: {
-      x: Math.round((node.position?.x || 0) * 1000) / 1000, // Round to avoid floating point issues
-      y: Math.round((node.position?.y || 0) * 1000) / 1000,
-    },
-    data: node.data,
-  }));
+  const normalizedNodes = (flowData.nodes || []).map(node => {
+    // Registry metadata is derived at load time; it is not a workflow edit.
+    const data = { ...(node.data || {}) };
+    for (const key of ["metadata", "icon", "description", "displayName", "inputs", "outputs"]) {
+      delete data[key];
+    }
+    return {
+      id: node.id,
+      type: node.type,
+      position: {
+        x: Math.round((node.position?.x || 0) * 1000) / 1000,
+        y: Math.round((node.position?.y || 0) * 1000) / 1000,
+      },
+      data,
+    };
+  });
 
   // Normalize edges - only include properties that matter for saving
   const normalizedEdges = (flowData.edges || []).map(edge => ({
@@ -146,6 +160,13 @@ type RuntimePendingTransition = {
 
 const runtimePendingTransitions = new Map<string, RuntimePendingTransition>();
 
+const clearRuntimePendingTransitions = () => {
+  for (const transition of runtimePendingTransitions.values()) {
+    if (transition.timeoutId) clearTimeout(transition.timeoutId);
+  }
+  runtimePendingTransitions.clear();
+};
+
 const mergeReportedNodeStatuses = (
   current: Record<string, NodeStatus>,
   reported: unknown,
@@ -176,31 +197,6 @@ const mergeReportedNodeStatuses = (
     }
   }
 
-  return next;
-};
-
-const mergeReportedEdgeStatuses = (
-  current: Record<string, NodeStatus>,
-  reported: unknown,
-  fallbackSuccessEdgeIds: string[] = []
-): Record<string, NodeStatus> => {
-  const next = { ...current };
-
-  Object.keys(next).forEach((edgeId) => {
-    if (next[edgeId] === "pending") delete next[edgeId];
-  });
-
-  if (reported && typeof reported === "object") {
-    Object.entries(reported as Record<string, unknown>).forEach(([edgeId, status]) => {
-      if (status === "pending" || status === "success" || status === "failed") {
-        next[edgeId] = status;
-      }
-    });
-  }
-
-  fallbackSuccessEdgeIds.forEach((edgeId) => {
-    if (!(edgeId in next)) next[edgeId] = "success";
-  });
   return next;
 };
 
@@ -335,6 +331,8 @@ const normalizeExecutionForCanvas = (execution: any, currentNodes: Node[]): any 
         execution.result?.executed_nodes ??
         [],
       node_outputs: nodeOutputs ?? execution.result?.node_outputs ?? {},
+      node_statuses: resultPayload.node_statuses ?? execution.result?.node_statuses,
+      edge_statuses: resultPayload.edge_statuses ?? execution.result?.edge_statuses,
       session_id: resultPayload.session_id ?? execution.result?.session_id,
       status: resultPayload.status ?? execution.status,
     },
@@ -423,6 +421,11 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   const hasInitializedEmptyCanvas = useRef(false);
   const loadedWorkflowIdRef = useRef<string | null>(null);
   const isImportingRef = useRef(false);
+  const [metadataReady, setMetadataReady] = useState(false);
+  const [loadedRouteId, setLoadedRouteId] = useState<string | null | undefined>(undefined);
+  const [hydratedWorkflowId, setHydratedWorkflowId] = useState<string | null>(null);
+  const [canvasLoadError, setCanvasLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const { screenToFlowPosition, zoomIn, zoomOut, fitView } = useReactFlow();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
@@ -432,8 +435,10 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   const [nodeStatus, setNodeStatus] = useState<Record<string, NodeStatus>>({});
   const [edgeStatus, setEdgeStatus] = useState<Record<string, NodeStatus>>({});
 
-  // Edge animation and edge color now share one source of truth. The setter
-  // adapter preserves existing listener call sites while writing edgeStatus.
+  // Active-edge notifications may overlap (parallel branches) or arrive before
+  // a delayed node_end. Never turn an in-progress edge back into an untouched
+  // edge merely because another edge became active or the animation was reset.
+  // Only a terminal execution event or a new run may settle/reset its status.
   const setActiveEdges = useCallback<
     React.Dispatch<React.SetStateAction<string[]>>
   >((nextActiveEdges) => {
@@ -445,18 +450,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
         typeof nextActiveEdges === "function"
           ? nextActiveEdges(currentActiveEdges)
           : nextActiveEdges;
-      const activeEdgeIds = new Set(resolvedActiveEdges);
-      const nextStatuses = { ...currentStatuses };
-
-      Object.entries(nextStatuses).forEach(([edgeId, status]) => {
-        if (status === "pending" && !activeEdgeIds.has(edgeId)) {
-          delete nextStatuses[edgeId];
-        }
-      });
-      activeEdgeIds.forEach((edgeId) => {
-        nextStatuses[edgeId] = "pending";
-      });
-      return nextStatuses;
+      return markActiveExecutionEdges(currentStatuses, resolvedActiveEdges);
     });
   }, []);
   const [activeExecutionId, setActiveExecutionId] = useState<string | null>(null);
@@ -593,12 +587,12 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
     setCurrentWorkflow,
     isLoading,
     error,
+    clearError: clearWorkflowError,
     hasUnsavedChanges,
     setHasUnsavedChanges,
     fetchWorkflows,
     updateWorkflow,
     createWorkflow,
-    fetchWorkflow,
     deleteWorkflow,
     updateWorkflowStatus,
     updateWorkflowVisibility,
@@ -607,17 +601,17 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   const { 
     nodes: availableNodes, 
     customNodes,
-    fetchNodes,
     fetchCategories,
-    fetchCustomNodes
+    ensureNodesReady,
   } = useNodes();
 
-  // Load all node metadata on canvas mount to ensure registry is available for import/load
+  const isCanvasReady = metadataReady && loadedRouteId === (workflowId || null) &&
+    (!workflowId || (currentWorkflow?.id === workflowId && hydratedWorkflowId === workflowId));
+
+  // Categories are sidebar data, not a prerequisite for opening a workflow.
   useEffect(() => {
-    fetchNodes();
-    fetchCategories();
-    fetchCustomNodes();
-  }, [fetchNodes, fetchCategories, fetchCustomNodes]);
+    fetchCategories().catch(() => undefined);
+  }, [fetchCategories]);
 
   // Smart suggestions integration
   const { setLastAddedNode, updateRecommendations } = useSmartSuggestions();
@@ -659,6 +653,14 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
         activeExecutionId;
 
       // Reset active nodes and edges states immediately
+      clearRuntimePendingTransitions();
+      setEdgeStatus((current) => cancelPendingExecutionEdges(current));
+      setNodeStatus((current) => Object.fromEntries(
+        Object.entries(current).map(([nodeId, status]) => [
+          nodeId,
+          status === "pending" ? "cancelled" : status,
+        ])
+      ));
       setActiveEdges([]);
       setActiveNodes([]);
       setActiveExecutionId(null);
@@ -729,6 +731,26 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
           // Update store
           setCurrentExecutionForWorkflow(currentWorkflow.id, normalizeExecutionForCanvas(execution, nodes));
 
+          // Reconcile the canvas with the durable final execution snapshot. A
+          // missed SSE event must not leave an edge indefinitely animated.
+          const finalResult = execution.outputs || execution.result;
+          if (execution.status === "cancelled") {
+            setEdgeStatus((current) => cancelPendingExecutionEdges(current));
+            setNodeStatus((current) => Object.fromEntries(
+              Object.entries(current).map(([nodeId, status]) => [
+                nodeId,
+                status === "pending" ? "cancelled" : status,
+              ])
+            ));
+          } else if (finalResult && typeof finalResult === "object") {
+            setNodeStatus((current) =>
+              mergeReportedNodeStatuses(current, finalResult.node_statuses, nodes)
+            );
+            setEdgeStatus((current) =>
+              mergeReportedEdgeStatuses(current, finalResult.edge_statuses)
+            );
+          }
+
           // Clear active node and edge highlights
           setActiveEdges([]);
           setActiveNodes([]);
@@ -742,7 +764,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
       console.log(`[FlowCanvas] Cleaning up polling for execution ${currentExecution.id}`);
       clearInterval(intervalId);
     };
-  }, [currentWorkflow?.id, currentExecution?.id, currentExecution?.status, nodes, setCurrentExecutionForWorkflow, setActiveEdges, setActiveNodes]);
+  }, [currentWorkflow?.id, currentExecution?.id, currentExecution?.status, nodes, setCurrentExecutionForWorkflow, setNodeStatus, setEdgeStatus, setActiveEdges, setActiveNodes]);
 
   // Clear execution data when workflow structure changes (nodes or edges added/removed/reconnected)
   const previousStructureRef = useRef<{ nodeIds: string[]; edgeConnections: string[] }>({
@@ -858,29 +880,46 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   const handleErrorDismiss = useCallback(() => {
     setDetailedExecutionError(null);
     setErrorNodeId(null);
-  }, []);
+    clearWorkflowError();
+    clearExecutionError();
+  }, [clearWorkflowError, clearExecutionError]);
 
   useEffect(() => {
-    if (workflowId) {
-      // Fetch the selected workflow directly
-      fetchWorkflow(workflowId).catch(() => {
-        setCurrentWorkflow(null);
-        clearAllChats(); // Clear chats when workflow loading fails
-        enqueueSnackbar("Workflow could not be found or loaded.", {
-          variant: "error",
-        });
-      });
-      hasInitializedEmptyCanvas.current = false;
-    } else {
-      // Reset state for a new workflow
-      setCurrentWorkflow(null);
-      setNodes([]);
-      setEdges([]);
-      setWorkflowName("Untitled Workflow");
-      clearAllChats(); // Clear chats for new workflow
-      hasInitializedEmptyCanvas.current = false;
-    }
-  }, [workflowId]);
+    let cancelled = false;
+    setMetadataReady(false);
+    setLoadedRouteId(undefined);
+    setHydratedWorkflowId(null);
+    setCanvasLoadError(null);
+    setCurrentWorkflow(null);
+    setNodes([]);
+    setEdges([]);
+    resetWorkflowHistory([], []);
+    loadedWorkflowIdRef.current = null;
+    isImportingRef.current = false;
+    hasInitializedEmptyCanvas.current = false;
+    clearAllChats();
+
+    const openWorkflow = async () => {
+      try {
+        // Metadata and graph are independent requests, but neither may be
+        // committed to the canvas until both have completed successfully.
+        const [workflow] = await Promise.all([
+          workflowId ? WorkflowService.getWorkflow(workflowId) : Promise.resolve(null),
+          ensureNodesReady(loadAttempt > 0),
+        ]);
+        if (cancelled) return;
+        setMetadataReady(true);
+        setLoadedRouteId(workflowId || null);
+        setCurrentWorkflow(workflow);
+      } catch (error) {
+        if (cancelled) return;
+        setCanvasLoadError(error instanceof Error ? error.message : "Workflow could not be loaded.");
+      }
+    };
+
+    void openWorkflow();
+    return () => { cancelled = true; };
+  }, [workflowId, loadAttempt, ensureNodesReady, setCurrentWorkflow, setNodes, setEdges, clearAllChats, resetWorkflowHistory]);
 
   useEffect(() => {
     if (currentWorkflow?.name) {
@@ -917,6 +956,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
 
 
   useEffect(() => {
+    if (!metadataReady) return;
     // If currentWorkflow is null and we had a loaded workflow, reset the canvas
     if (!currentWorkflow) {
       if (loadedWorkflowIdRef.current !== null && !isImportingRef.current) {
@@ -925,76 +965,36 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
         resetWorkflowHistory([], []);
         loadedWorkflowIdRef.current = null;
       }
+      setHydratedWorkflowId(null);
       isImportingRef.current = false;
       return;
     }
 
     // ONLY load if this is a DIFFERENT workflow or if it hasn't been loaded/initialized yet
     if (loadedWorkflowIdRef.current !== currentWorkflow.id) {
-      const { nodes: rawNodes, edges } = currentWorkflow.flow_data || {};
-      const combinedNodes = [...(availableNodes || []), ...(customNodes || [])];
-
-      // Inject missing metadata/colors for nodes from availableNodes registry
-      const enrichedNodes = (rawNodes || []).map((node) => {
-        if (combinedNodes?.length > 0) {
-          const nodeDef = combinedNodes.find((n) => n.name === node.type || (n as any).id === node.type);
-          if (nodeDef) {
-            const def = nodeDef as any;
-            if (!node.data?.metadata) {
-              return {
-                ...node,
-                data: {
-                  ...node.data,
-                  metadata: def,
-                  icon: def.icon,
-                  description: def.description,
-                  displayName: def.display_name,
-                  inputs: def.inputs,
-                  outputs: def.outputs
-                }
-              };
-            } else if (def.colors && JSON.stringify(node.data.metadata.colors) !== JSON.stringify(def.colors)) {
-              return {
-                ...node,
-                data: {
-                  ...node.data,
-                  metadata: {
-                    ...node.data.metadata,
-                    colors: def.colors
-                  }
-                }
-              };
-            }
-          }
-        }
-        return node;
-      });
-
-      setNodes(enrichedNodes);
-
-      // Clean up invalid edges that reference non-existent nodes
-      if (edges && enrichedNodes) {
-        const nodeIds = new Set(enrichedNodes.map((n) => n.id));
-        const validEdges = edges.filter(
-          (edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)
-        );
-        setEdges(validEdges);
-        resetWorkflowHistory(enrichedNodes, validEdges);
-      } else {
-        const loadedEdges = edges || [];
-        setEdges(loadedEdges);
-        resetWorkflowHistory(enrichedNodes, loadedEdges);
+      try {
+        const prepared = hydrateWorkflowGraph(currentWorkflow.flow_data, [
+          ...(availableNodes || []),
+          ...(customNodes || []),
+        ]);
+        setNodes(prepared.nodes as Node[]);
+        setEdges(prepared.edges as Edge[]);
+        resetWorkflowHistory(prepared.nodes as Node[], prepared.edges as Edge[]);
+        loadedWorkflowIdRef.current = currentWorkflow.id;
+        setHydratedWorkflowId(currentWorkflow.id);
+        setCanvasLoadError(null);
+      } catch (error) {
+        setHydratedWorkflowId(null);
+        setCanvasLoadError(error instanceof Error ? error.message : "Workflow could not be opened.");
       }
-
-      loadedWorkflowIdRef.current = currentWorkflow.id;
     }
 
     // Reset import flag after every useEffect run (self-healing)
     isImportingRef.current = false;
-  }, [currentWorkflow, availableNodes, customNodes, resetWorkflowHistory]);
+  }, [currentWorkflow, availableNodes, customNodes, metadataReady, setNodes, setEdges, resetWorkflowHistory]);
 
   useEffect(() => {
-    if (currentWorkflow) {
+    if (currentWorkflow && hydratedWorkflowId === currentWorkflow.id) {
       const currentFlowData: WorkflowData = {
         nodes: nodes as WorkflowNode[],
         edges: edges as WorkflowEdge[],
@@ -1005,7 +1005,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
         normalizeFlowDataForComparison(currentFlowData) !== normalizeFlowDataForComparison(originalFlowData);
       setHasUnsavedChanges(hasChanges);
     }
-  }, [nodes, edges, currentWorkflow]);
+  }, [nodes, edges, currentWorkflow, hydratedWorkflowId, setHasUnsavedChanges]);
 
   // Load chat history on component mount
   useEffect(() => {
@@ -1221,6 +1221,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   );
 
   const handleSave = useCallback(async () => {
+    if (!isCanvasReady) return;
     const flowData: WorkflowData = {
       nodes: nodes as WorkflowNode[],
       edges: edges as WorkflowEdge[],
@@ -1287,6 +1288,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
       markSaveError();
     }
   }, [
+    isCanvasReady,
     currentWorkflow,
     nodes,
     edges,
@@ -1391,7 +1393,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
 
   // Auto-save function
   const handleAutoSave = useCallback(async () => {
-    if (!autoSaveEnabled || !hasUnsavedChanges || !currentWorkflow) {
+    if (!isCanvasReady || !autoSaveEnabled || !hasUnsavedChanges || !currentWorkflow) {
       return;
     }
 
@@ -1431,6 +1433,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
       });
     }
   }, [
+    isCanvasReady,
     autoSaveEnabled,
     hasUnsavedChanges,
     currentWorkflow,
@@ -1446,7 +1449,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
 
   // Auto-save timer effect
   useEffect(() => {
-    if (!autoSaveEnabled || !currentWorkflow) {
+    if (!isCanvasReady || !autoSaveEnabled || !currentWorkflow) {
       return;
     }
 
@@ -1458,6 +1461,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
 
     return () => clearInterval(timer);
   }, [
+    isCanvasReady,
     autoSaveEnabled,
     autoSaveInterval,
     hasUnsavedChanges,
@@ -1475,6 +1479,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
 
       try {
         // Reset previous statuses
+        clearRuntimePendingTransitions();
         setNodeStatus({ [nodeId]: "pending" });
         setEdgeStatus({});
 
@@ -1702,7 +1707,8 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
                     mergeReportedEdgeStatuses(
                       current,
                       evt.edge_statuses,
-                      getEventEdgeIds(evt)
+                      getEventEdgeIds(evt),
+                      "failed"
                     )
                   );
 
@@ -1871,7 +1877,8 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
           mergeReportedEdgeStatuses(
             current,
             error.edge_statuses,
-            getEventEdgeIds(error)
+            getEventEdgeIds(error),
+            "failed"
           )
         );
         setActiveEdges([]);
@@ -2320,6 +2327,21 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
   );
 
 
+  if (!isCanvasReady) {
+    return canvasLoadError ? (
+      <div className="flex h-screen w-full flex-col items-center justify-center gap-4 bg-black px-6 text-center text-white">
+        <p role="alert">{canvasLoadError}</p>
+        <button
+          type="button"
+          className="rounded-lg border border-gray-600 px-4 py-2 hover:bg-gray-800"
+          onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+        >
+          Retry opening workflow
+        </button>
+      </div>
+    ) : <div className="h-screen w-full bg-black" aria-busy="true" />;
+  }
+
   return (
     <>
       <Navbar
@@ -2337,7 +2359,11 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
         lastAutoSave={lastAutoSave}
         onAutoSaveSettings={handleAutoSaveSettings}
         updateWorkflowVisibility={updateWorkflowVisibility}
-        onImportStart={() => { isImportingRef.current = true; loadedWorkflowIdRef.current = null; }}
+        onImportStart={() => {
+          isImportingRef.current = true;
+          loadedWorkflowIdRef.current = null;
+          setHydratedWorkflowId(null);
+        }}
         onWorkflowImported={(importedNodes, importedEdges) => {
           resetWorkflowHistory(importedNodes, importedEdges);
         }}
@@ -2354,7 +2380,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
       />
       <div className="w-full h-full relative pt-16 flex bg-black">
         {/* Left Activity Bar */}
-        <div className="fixed left-0 top-16 w-16 h-[calc(100vh-4rem)] bg-[#18181B] border-r border-gray-800/80 z-30 flex flex-col items-center justify-between py-4 select-none">
+        <div className="fixed left-0 top-16 w-16 h-[calc(100vh-4rem)] bg-[var(--kai-sidebar)] border-r border-gray-800/80 z-30 flex flex-col items-center justify-between py-4 select-none">
           {/* Top section: Nodes */}
           <div className="flex flex-col items-center gap-4 w-full">
             {/* Nodes Panel Toggle Button */}
@@ -2362,7 +2388,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
               onClick={() => setIsSidebarOpen(!isSidebarOpen)}
               className={`p-3 rounded-xl transition-all duration-200 border ${
                 isSidebarOpen
-                  ? "bg-blue-600/10 text-blue-400 border-blue-500/20 shadow-lg"
+                  ? "bg-[var(--kai-accent)]/20 text-[var(--kai-accent-text)] border-[var(--kai-accent)]/55"
                   : "text-white border-transparent hover:bg-gray-800"
               }`}
               title={isSidebarOpen ? "Close Nodes Panel" : "Open Nodes Panel"}
@@ -2381,7 +2407,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
               onClick={() => setIsLogPanelOpen(!isLogPanelOpen)}
               className={`p-3 rounded-xl transition-all duration-200 border ${
                 isLogPanelOpen
-                  ? "bg-blue-600/10 text-blue-400 border-blue-500/20"
+                  ? "bg-[var(--kai-accent)]/20 text-[var(--kai-accent-text)] border-[var(--kai-accent)]/55"
                   : "text-white border-transparent hover:bg-gray-800"
               }`}
               title="Toggle Backend Logs"
@@ -2394,7 +2420,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
               onClick={() => setIsTutorialOpen(true)}
               className={`p-3 rounded-xl transition-all duration-200 border ${
                 isTutorialOpen
-                  ? "bg-blue-600/10 text-blue-400 border-blue-500/20"
+                  ? "bg-[var(--kai-accent)]/20 text-[var(--kai-accent-text)] border-[var(--kai-accent)]/55"
                   : "text-white border-transparent hover:bg-gray-800"
               }`}
               title="Open Tutorials"
@@ -2413,7 +2439,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
           <ErrorDisplayComponent
             error={detailedExecutionError || error}
             onRetry={detailedExecutionError ? handleErrorRetry : undefined}
-            onDismiss={detailedExecutionError ? handleErrorDismiss : undefined}
+            onDismiss={handleErrorDismiss}
           />
 
           {/* ReactFlow Canvas */}
@@ -2439,7 +2465,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
           {/* Horizontal Canvas Controls */}
           <div
             style={isLogPanelOpen ? { bottom: `${logPanelHeight + 16}px` } : undefined}
-            className="absolute left-20 bottom-4 z-10 flex items-center gap-1 bg-[#18181B] border border-gray-800/80 p-1.5 rounded-xl shadow-[0_8px_32px_rgba(0,0,0,0.5)] select-none"
+            className="absolute left-20 bottom-4 z-10 flex items-center gap-1 bg-[var(--kai-sidebar)] border border-gray-800/80 p-1.5 rounded-xl shadow-[0_8px_32px_var(--kai-shadow-overlay)] select-none"
           >
             {/* Zoom In Button */}
             <button
@@ -2485,7 +2511,7 @@ function FlowCanvas({ workflowId }: FlowCanvasProps) {
           <button
             style={isLogPanelOpen ? { bottom: `${logPanelHeight + 20}px` } : undefined}
             className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-3 transition-[background-color,border-color,color,box-shadow] duration-150 backdrop-blur-sm border ${chatOpen
-              ? "bg-blue-600 text-white border-blue-400/30 shadow-blue-500/25"
+              ? "bg-[var(--kai-accent)]/20 text-[var(--kai-accent-text)] border-[var(--kai-accent)]/55"
               : "bg-gray-900/80 text-gray-300 border-gray-700/50 hover:bg-gray-800/90 hover:border-gray-600/50 hover:text-white"
               }`}
             onClick={() => setChatOpen((v) => !v)}
@@ -2774,6 +2800,7 @@ function useChatExecutionListener(
 ) {
   useEffect(() => {
     const handleChatExecutionStart = () => {
+      clearRuntimePendingTransitions();
       setNodeStatus({});
       setEdgeStatus({});
       setActiveEdges([]);
@@ -2810,7 +2837,8 @@ function useChatExecutionListener(
         mergeReportedEdgeStatuses(
           current,
           detail.edge_statuses,
-          getEventEdgeIds(detail)
+          getEventEdgeIds(detail),
+          "failed"
         )
       );
 
@@ -3014,9 +3042,8 @@ function useWebhookExecutionListener(
 
     const eventSources: EventSource[] = [];
     const processedEventIds = new Set<string>(); // Event deduplication
+    let visibleExecutionId: string | null = null;
     const retryCounts = new Map<string, number>(); // Retry tracking per webhook
-    const MAX_RETRIES = 5;
-    const INITIAL_RETRY_DELAY = 1000; // 1 second
 
     // Fallback completion timer
     let fallbackTimeout: NodeJS.Timeout | null = null;
@@ -3031,6 +3058,12 @@ function useWebhookExecutionListener(
     let lastUpdateTime = 0;
     const THROTTLE_DELAY = 50; // ms
     const pendingUpdates: Array<() => void> = [];
+    let pendingUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+    const discardPendingUpdates = () => {
+      if (pendingUpdateTimer !== null) clearTimeout(pendingUpdateTimer);
+      pendingUpdateTimer = null;
+      pendingUpdates.length = 0;
+    };
 
     // Track webhook execution data for FullscreenNodeModal
     const webhookExecutionData = new Map<string, {
@@ -3071,7 +3104,7 @@ function useWebhookExecutionListener(
         return;
       }
 
-      const streamUrl = `${baseUrl}/${config.API_START}/${config.API_VERSION_ONLY}/webhook-test/${webhookId}/stream`;
+      const streamUrl = `${baseUrl}${config.API_PREFIX}/webhook-test/${webhookId}/stream`;
       console.log(`[WebhookListener] Connecting to Webhook EventSource at: ${streamUrl}`);
 
       try {
@@ -3079,26 +3112,13 @@ function useWebhookExecutionListener(
 
         eventSource.onerror = (error) => {
           const retryCount = retryCounts.get(webhookId) || 0;
-
-          if (retryCount < MAX_RETRIES) {
-            const delay = INITIAL_RETRY_DELAY * Math.pow(2, retryCount); // Exponential backoff
-            console.warn(
-              `[WebhookListener] Webhook stream error for ${webhookId} at URL: ${streamUrl} (readyState: ${eventSource.readyState}). Retrying in ${delay}ms (attempt ${retryCount + 1}/${MAX_RETRIES})`
-            );
-
-            retryCounts.set(webhookId, retryCount + 1);
-
-            // Close and reconnect after delay
-            setTimeout(() => {
-              eventSource.close();
-            }, delay);
-          } else {
-            console.error(
-              `[WebhookListener] Webhook stream error for ${webhookId} at URL: ${streamUrl}. Max retries reached. ReadyState: ${eventSource.readyState}. Connection failed.`,
-              error
-            );
-            retryCounts.delete(webhookId);
-          }
+          retryCounts.set(webhookId, retryCount + 1);
+          // EventSource reconnects automatically. Closing this instance here
+          // permanently detached the canvas until the component remounted.
+          console.warn(
+            `[WebhookListener] Stream interrupted for ${webhookId} (readyState: ${eventSource.readyState}, interruptions: ${retryCount + 1}); browser will reconnect.`,
+            error
+          );
         };
 
         eventSource.onmessage = async (event) => {
@@ -3129,7 +3149,9 @@ function useWebhookExecutionListener(
             // Backend already executes the workflow, we just need to process the events for UI updates
             if (data.type === "webhook_execution_event" && data.event) {
               // Event deduplication
-              const eventId = `${data.execution_id || 'unknown'}-${data.event.type}-${data.event.node_id || 'unknown'}-${data.timestamp || Date.now()}`;
+              const eventId = typeof data.event.sequence === "number"
+                ? `${data.execution_id || "unknown"}-${data.event.sequence}`
+                : `${data.execution_id || 'unknown'}-${data.event.type}-${data.event.node_id || 'unknown'}-${data.timestamp || Date.now()}`;
               if (processedEventIds.has(eventId)) {
                 console.warn("[WebhookListener] Duplicate webhook event ignored:", eventId);
                 return;
@@ -3148,6 +3170,14 @@ function useWebhookExecutionListener(
               const eventType = executionEvent.type || executionEvent.event;
               const node_id = executionEvent.node_id;
               const executionId = data.execution_id || 'unknown';
+
+              // The canvas displays one run at a time. Late events from a
+              // previous webhook run must not repaint a newer run's graph.
+              if (visibleExecutionId && visibleExecutionId !== executionId &&
+                  webhookExecutionData.has(executionId)) {
+                return;
+              }
+              visibleExecutionId = executionId;
 
               console.log("[WebhookListener] Processing event:", { type: eventType, node_id, executionId });
 
@@ -3168,11 +3198,14 @@ function useWebhookExecutionListener(
                     const pending = pendingUpdates.shift();
                     if (pending) pending();
                   }
+                  if (pendingUpdateTimer !== null) clearTimeout(pendingUpdateTimer);
+                  pendingUpdateTimer = null;
                 } else {
                   pendingUpdates.push(updateFn);
                   // Schedule batch update
                   if (pendingUpdates.length === 1) {
-                    setTimeout(() => {
+                    pendingUpdateTimer = setTimeout(() => {
+                      pendingUpdateTimer = null;
                       const batch = pendingUpdates.splice(0);
                       batch.forEach(fn => fn());
                       lastUpdateTime = Date.now();
@@ -3185,8 +3218,10 @@ function useWebhookExecutionListener(
               if (!webhookExecutionData.has(executionId)) {
                 console.log("[WebhookListener] New execution started. Clearing active canvas states. executionId:", executionId);
                 clearFallbackTimeout();
+                discardPendingUpdates();
 
                 // Clear previous run statuses on new execution
+                clearRuntimePendingTransitions();
                 setNodeStatus({});
                 setEdgeStatus({});
                 setActiveEdges([]);
@@ -3300,6 +3335,8 @@ function useWebhookExecutionListener(
                       result: execData.result,
                       executed_nodes: execData.executedNodes,
                       node_outputs: execData.nodeOutputs,
+                      node_statuses: executionEvent.node_statuses,
+                      edge_statuses: executionEvent.edge_statuses,
                       session_id: execData.sessionId,
                       status: "completed" as const,
                     },
@@ -3458,6 +3495,7 @@ function useWebhookExecutionListener(
               if (eventType === "complete" || eventType === "workflow_complete") {
                 console.log("[WebhookListener] complete / workflow_complete UI reset.");
                 clearFallbackTimeout();
+                discardPendingUpdates();
                 setNodeStatus((current) =>
                   mergeReportedNodeStatuses(
                     current,
@@ -3468,10 +3506,8 @@ function useWebhookExecutionListener(
                 setEdgeStatus((current) =>
                   mergeReportedEdgeStatuses(current, executionEvent.edge_statuses)
                 );
-                throttledUpdate(() => {
-                  setActiveEdges([]);
-                  setActiveNodes([]);
-                });
+                setActiveEdges([]);
+                setActiveNodes([]);
               }
 
               // Handle general execution error event
@@ -3479,6 +3515,7 @@ function useWebhookExecutionListener(
                 const ev = executionEvent as any;
                 console.error("[WebhookListener] workflow_error details:", ev);
                 clearFallbackTimeout();
+                discardPendingUpdates();
                 window.dispatchEvent(
                   new CustomEvent("chat-execution-error", {
                     detail: {
@@ -3555,6 +3592,7 @@ function useWebhookExecutionListener(
     return () => {
       console.log("[WebhookListener] Cleaning up. Closing EventSource count:", eventSources.length);
       clearFallbackTimeout();
+      discardPendingUpdates();
       eventSources.forEach((es) => {
         try {
           es.close();
@@ -3565,7 +3603,6 @@ function useWebhookExecutionListener(
       // Clear memory
       processedEventIds.clear();
       retryCounts.clear();
-      pendingUpdates.length = 0;
       webhookExecutionData.clear();
     };
   }, [webhookKey, workflowId, currentWorkflowId, setCurrentExecutionForWorkflow, setNodeStatus, setEdgeStatus, setActiveEdges, setActiveNodes]);
@@ -3659,7 +3696,7 @@ function useKafkaExecutionListener(
 
     kafkaNodes.forEach((node) => {
       const listenerId = node.id;
-      const streamUrl = `${baseUrl}/${config.API_START}/${config.API_VERSION_ONLY}/kafka/listeners/${listenerId}/stream`;
+      const streamUrl = `${baseUrl}${config.API_PREFIX}/kafka/listeners/${listenerId}/stream`;
       console.log(`[KafkaListener] Connecting to Kafka EventSource at: ${streamUrl}`);
 
       try {
@@ -3712,6 +3749,7 @@ function useKafkaExecutionListener(
               clearFallbackTimeout();
 
               // Clear previous run statuses on new execution
+              clearRuntimePendingTransitions();
               setNodeStatus({});
               setEdgeStatus({});
               setActiveEdges([]);
@@ -4083,7 +4121,7 @@ function useErrorTriggerExecutionListener(
       console.log(`config.API_BASE_URL is empty for ErrorTrigger, using window.location.origin as fallback: ${baseUrl}`);
     }
 
-    const streamUrl = `${baseUrl}/${config.API_START}/${config.API_VERSION_ONLY}/workflows/error-trigger/${currentWorkflowId}/stream`;
+    const streamUrl = `${baseUrl}${config.API_PREFIX}/workflows/error-trigger/${currentWorkflowId}/stream`;
     console.log(`Connecting to ErrorTrigger EventSource at: ${streamUrl}`);
 
     let eventSource: EventSource | null = null;
@@ -4146,6 +4184,7 @@ function useErrorTriggerExecutionListener(
             clearFallbackTimeout();
 
             // Clear previous run statuses on new execution
+            clearRuntimePendingTransitions();
             setNodeStatus({});
             setEdgeStatus({});
             setActiveEdges([]);
@@ -4518,7 +4557,7 @@ function useTimerExecutionListener(
       const timerId = node.data?.timer_id || node.id;
       if (!timerId) return;
 
-      const streamUrl = `${baseUrl}/${config.API_START}/timers/${timerId}/stream`;
+      const streamUrl = `${baseUrl}${config.API_PREFIX}/timers/${timerId}/stream`;
       console.log(`[TimerListener] Connecting to Timer EventSource at: ${streamUrl}`);
 
       try {
@@ -4555,6 +4594,7 @@ function useTimerExecutionListener(
                 console.log("[TimerListener] New execution started. Clearing active canvas states. executionId:", executionId);
                 clearFallbackTimeout();
 
+                clearRuntimePendingTransitions();
                 setNodeStatus({});
                 setEdgeStatus({});
                 setActiveEdges([]);

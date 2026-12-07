@@ -2,7 +2,7 @@
 import json
 import logging
 import uuid
-from typing import Any, Dict, Optional, AsyncGenerator, List
+from typing import Any, Dict, Optional, List
 from datetime import datetime, timedelta
 from sqlalchemy import and_, func as sql_func
 
@@ -29,6 +29,7 @@ from app.services.workflow_service import WorkflowService, WorkflowTemplateServi
 from app.services.dependencies import get_workflow_service_dep, get_workflow_template_service_dep, get_execution_service_dep
 from app.services.execution_service import ExecutionService
 from app.services.chat_service import ChatService
+from app.services.variable_service import VariableService
 from app.schemas.chat import ChatMessageCreate
 from app.schemas.execution import WorkflowExecutionCreate, WorkflowExecutionUpdate
 from app.core.execution_queue import execution_queue
@@ -579,6 +580,7 @@ class AdhocExecuteRequest(BaseModel):
     session_id: Optional[str] = None
     chatflow_id: Optional[str] = None  # Yeni eklenen alan
     workflow_id: Optional[str] = None  # Execution kaydı için workflow_id
+    edited_message_id: Optional[uuid.UUID] = None
     node_id: Optional[str] = None
     node_outputs: Optional[Dict[str, Any]] = None
 
@@ -705,9 +707,10 @@ async def execute_node(
             user_context=user_context,
         )
         engine = build_result[2]
+        runtime_variables = await VariableService().get_runtime_values(db, current_user.id, workflow_id)
         result = await engine.base_builder.execute_node(
             node_id=req.node_id,
-            inputs={"input": req.input_text},
+            inputs={"input": req.input_text, "vars": runtime_variables},
             session_id=session_id,
             user_id=user_context["user_id"],
             owner_id=user_context["owner_id"],
@@ -731,26 +734,15 @@ async def execute_adhoc_workflow(
     Execute a workflow directly from flow data and stream the output.
     This is the primary endpoint for running workflows from the frontend.
     """
-    # Check if this is an internal webhook call
-    is_internal_call = request.headers.get("X-Internal-Call") == "true"
-    
-    # For internal calls, allow execution without authentication
-    if not current_user and not is_internal_call:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required"
-        )
-    
+    # Webhooks execute through WorkflowExecutor in process. HTTP callers cannot
+    # select a system identity by sending X-Internal-Call.
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
     executor = get_workflow_executor()
     chat_service = ChatService(db)
-    
-    # Handle user for internal calls
-    if is_internal_call:
-        user = await executor.get_or_create_master_user(db)
-        user_id = user.id
-    else:
-        user = current_user
-        user_id = current_user.id
+    user = current_user
+    user_id = current_user.id
 
     chatflow_id = uuid.UUID(req.chatflow_id) if req.chatflow_id else None
     
@@ -820,6 +812,22 @@ async def execute_adhoc_workflow(
         await db.commit()
         await db.refresh(workflow)
     
+    if req.edited_message_id:
+        if not chatflow_id or not req.workflow_id:
+            raise HTTPException(status_code=400, detail="Editing requires a chat and workflow")
+        try:
+            edited = await chat_service.edit_user_message(
+                req.edited_message_id,
+                chatflow_id,
+                user_id,
+                req.input_text,
+                workflow.id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not edited:
+            raise HTTPException(status_code=404, detail="Editable chat message not found")
+
     # Prepare execution context using WorkflowExecutor
     ctx = await executor.prepare_execution_context(
         db=db,
@@ -827,12 +835,12 @@ async def execute_adhoc_workflow(
         execution_inputs={"input": req.input_text},
         user=user,
         session_id=session_id,
-        is_webhook=is_internal_call,
+        is_webhook=False,
         owner_id=workflow.user_id if req.workflow_id else user_id,
     )
     
-    # Create chat message (skip for webhook calls)
-    if not is_internal_call:
+    # Create chat message for browser/API execution
+    if not req.edited_message_id:
         try:
             await chat_service.create_chat_message(ChatMessageCreate(
                 role="user",
@@ -853,7 +861,7 @@ async def execute_adhoc_workflow(
         )
     except Exception as e:
         logger.error(f"Workflow execution failed: {e}", exc_info=True)
-        if not is_internal_call and chatflow_id:
+        if chatflow_id:
             try:
                 await chat_service.create_chat_message(
                     ChatMessageCreate(
@@ -926,7 +934,7 @@ async def execute_adhoc_workflow(
         finally:
             # Save a chat error in the existing assistant message shape.
             response_content = error_output or llm_output
-            if response_content and not is_internal_call:
+            if response_content:
                 try:
                     await chat_service.create_chat_message(
                         ChatMessageCreate(
@@ -1107,8 +1115,9 @@ async def execute_timer_node_manually(
         
         # Build and execute the workflow
         engine.build(flow_data=flow_data, user_context=user_context)
+        runtime_variables = await VariableService().get_runtime_values(db, current_user.id, workflow.id)
         result_stream = await engine.execute(
-            inputs={"input": "Manual TimerStartNode execution"},
+            inputs={"input": "Manual TimerStartNode execution", "vars": runtime_variables},
             stream=True,
             user_context=user_context,
         )

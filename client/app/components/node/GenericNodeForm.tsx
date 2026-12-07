@@ -26,6 +26,10 @@ import { Settings, Plus, X, ChevronDown } from "lucide-react";
 import { NodeDynamicSelect } from "./fields/NodeDynamicSelect";
 import { NodeColumnMapper } from "./fields/NodeColumnMapper";
 import { NodeDocumentEditor } from "./fields/NodeDocumentEditor";
+import { NodeMcpParameters } from "./fields/NodeMcpParameters";
+import { NodeDecisionCriteria } from "./fields/NodeDecisionCriteria";
+import { NodeDecisionQuestions } from "./fields/NodeDecisionQuestions";
+import { useVariableStore } from "~/stores/variables";
 
 interface GenericNodeFormProps {
   initialValues?: GenericData;
@@ -94,14 +98,22 @@ export default function GenericNodeForm({
   onSave,
   onChange,
 }: GenericNodeFormProps) {
+  const fetchVariables = useVariableStore((state) => state.fetchVariables);
+  useEffect(() => {
+    void fetchVariables().catch(() => {});
+  }, [fetchVariables]);
   const rawProperties = configData?.metadata?.properties || [];
   const nodeType =
     configData?.metadata?.name || configData?.name || configData?.type;
   // OpenAI GPT and OpenAI Compatible take the model from the credential; ignore stale saved metadata.
-  const properties =
+  const baseProperties: NodeProperty[] =
     nodeType === "OpenAIChat" || nodeType === "openai_gpt" || nodeType === "OpenAICompatible" || nodeType === "openai_compatible"
       ? rawProperties.filter((property: NodeProperty) => property.name !== "model_name")
       : rawProperties;
+  // Credentials belong at the start of Basic, regardless of their metadata order.
+  const properties = baseProperties
+    .map((property) => property.type === "credential-select" ? { ...property, tabName: "basic" } : property)
+    .sort((left, right) => Number(right.type === "credential-select") - Number(left.type === "credential-select"));
   const columnMapperSessionsRef = useRef<Record<string, any>>({});
 
   const tabs = properties.reduce((acc: any[], property: NodeProperty) => {
@@ -139,14 +151,25 @@ export default function GenericNodeForm({
   }, []);
 
   // Default values for missing fields
-  const initialValues = propInitialValues || {
+  const initialValues = { ...(propInitialValues || {
     ...properties.reduce((acc: any, property: NodeProperty) => {
       acc[property.name] =
         property.default ?? (property.type === "checkbox" ? false : "");
       return acc;
     }, {}),
     ...configData,
-  };
+  }) };
+  if (nodeType === "DecisionModelNode") {
+    initialValues.operation ??= "noul";
+    initialValues.additional_questions ??= [];
+  }
+  // Older forms copied a credential secret into this undeclared node field.
+  if (!properties.some((property) => property.name === "tavily_api_key")) {
+    delete initialValues.tavily_api_key;
+  }
+  if (nodeType === "McpClient" || nodeType === "McpClientTool") {
+    delete initialValues.authentication;
+  }
 
   // Validation function
   const validate =
@@ -163,10 +186,13 @@ export default function GenericNodeForm({
   const handleSubmit = (values: any) => {
     // Filter out optional fields that were not explicitly added by the user
     const optionalFieldNames = properties
-      .filter((p: NodeProperty) => !p.required && !(p.displayOptions?.show))
+      .filter((p: NodeProperty) => p.type !== "credential-select" && !p.required && !(p.displayOptions?.show))
       .map((p: NodeProperty) => p.name);
 
     const filteredValues = { ...values };
+    if (nodeType === "McpClient" || nodeType === "McpClientTool") {
+      delete filteredValues.authentication;
+    }
     for (const fieldName of optionalFieldNames) {
       if (!visibleOptionalFields.has(fieldName)) {
         delete filteredValues[fieldName];
@@ -199,6 +225,7 @@ export default function GenericNodeForm({
     return properties
       .filter((property: NodeProperty) => (property.tabName || "basic") === tabName)
       .filter((property: NodeProperty) =>
+        property.type === "credential-select" ||
         property.required ||
         visibleOptionalFields.has(property.name) ||
         (property.displayOptions && property.displayOptions.show)
@@ -209,6 +236,7 @@ export default function GenericNodeForm({
     return properties
       .filter((property: NodeProperty) => (property.tabName || "basic") === tabName)
       .filter((property: NodeProperty) =>
+        property.type !== "credential-select" &&
         !property.required &&
         !visibleOptionalFields.has(property.name) &&
         (!property.displayOptions || !property.displayOptions.show)
@@ -235,8 +263,13 @@ export default function GenericNodeForm({
         {({ values, errors, touched, isSubmitting, setFieldValue }) => (
           <>
             <FormValuesObserver values={values} initialValues={initialValues} onChange={onChange} />
-            <Form className="grid grid-cols-2 gap-3 w-full p-6">
+            <Form className="grid w-full grid-cols-2 gap-3 p-3">
               {getVisibleProperties(activeTab).map((property: NodeProperty) => {
+                if (
+                  nodeType === "DecisionModelNode" && values.operation === "noul" &&
+                  properties.some((item) => item.type === "decision-questions") &&
+                  ["instructions", "true_criterion", "false_criterion"].includes(property.name)
+                ) return null;
                 // Check display options
                 if (property.displayOptions?.show) {
                   const shouldShow = Object.entries(property.displayOptions.show).every(
@@ -314,6 +347,12 @@ export default function GenericNodeForm({
                           nodeType={nodeType}
                         />
                       );
+                    case "mcp-parameters":
+                      return <NodeMcpParameters property={fullWidthProperty} values={values} nodeType={nodeType} />;
+                    case "decision-criteria":
+                      return <NodeDecisionCriteria property={fullWidthProperty} value={values[property.name]} setValue={setFieldValue} />;
+                    case "decision-questions":
+                      return <NodeDecisionQuestions property={fullWidthProperty} />;
                     case "credential-select":
                       return (
                         <NodeCredentialSelect
@@ -351,7 +390,7 @@ export default function GenericNodeForm({
                         <NodeSessionId
                           property={fullWidthProperty}
                           values={values}
-                          setFieldValue={setFieldValue}
+                          nodeId={nodeId}
                         />
                       );
                     case "model-artifact-source":
@@ -372,23 +411,23 @@ export default function GenericNodeForm({
                   // Checkbox için kompakt görünüm
                   if (property.type === "checkbox") {
                     return (
-                      <div key={property.name} className="col-span-2 flex items-center justify-between bg-slate-800/50 border border-slate-600 rounded-lg px-4 py-3">
+                      <div key={property.name} className="kai-node-optional-card kai-node-optional-card--compact">
                         <FieldLabel
                           label={property.displayName}
                           helpText={getFieldHelpText(property)}
-                          className="text-sm text-slate-200"
+                          className="mb-0 min-w-0 text-sm text-[var(--kai-text-soft)]"
                         />
-                        <div className="flex items-center gap-3">
+                        <div className="kai-node-optional-actions">
                           {/* Toggle Switch */}
                           <button
                             type="button"
                             onClick={() => setFieldValue(property.name, !values[property.name])}
-                            className={`relative w-11 h-6 rounded-full transition-colors duration-200 ${values[property.name] ? "bg-blue-500" : "bg-slate-600"
-                              }`}
+                            className={`kai-node-toggle ${values[property.name] ? "is-active" : ""}`}
+                            role="switch"
+                            aria-checked={Boolean(values[property.name])}
                           >
                             <span
-                              className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform duration-200 ${values[property.name] ? "translate-x-5" : "translate-x-0"
-                                }`}
+                              className="kai-node-toggle-thumb"
                             />
                           </button>
                           {/* Remove Button */}
@@ -398,7 +437,8 @@ export default function GenericNodeForm({
                               removeOptionalField(property.name);
                               setFieldValue(property.name, false);
                             }}
-                            className="text-slate-400 hover:text-red-400 transition-colors"
+                            className="kai-node-optional-remove"
+                            aria-label={`Remove ${property.displayName}`}
                             title={`Remove ${property.displayName}`}
                           >
                             <X size={16} />
@@ -411,13 +451,13 @@ export default function GenericNodeForm({
                   // Compact view for Numbers (like a checkbox)
                   if (property.type === "number" && !property.unit) {
                     return (
-                      <div key={property.name} className="col-span-2 flex items-center justify-between bg-slate-800/50 border border-slate-600 rounded-lg px-4 py-3">
+                      <div key={property.name} className="kai-node-optional-card kai-node-optional-card--compact">
                         <FieldLabel
                           label={property.displayName}
                           helpText={getFieldHelpText(property)}
-                          className="text-sm text-slate-200"
+                          className="mb-0 min-w-0 text-sm text-[var(--kai-text-soft)]"
                         />
-                        <div className="flex items-center gap-3">
+                        <div className="kai-node-optional-actions">
                           <ThemedNumberInput
                             value={values[property.name] ?? property.default ?? ""}
                             onChange={(nextValue) =>
@@ -439,7 +479,8 @@ export default function GenericNodeForm({
                               removeOptionalField(property.name);
                               setFieldValue(property.name, property.default ?? "");
                             }}
-                            className="text-slate-400 hover:text-red-400 transition-colors"
+                            className="kai-node-optional-remove"
+                            aria-label={`Remove ${property.displayName}`}
                             title={`Remove ${property.displayName}`}
                           >
                             <X size={16} />
@@ -451,12 +492,13 @@ export default function GenericNodeForm({
 
                   // Diğer field türleri için container stili
                   return (
-                    <div key={property.name} className="col-span-2 relative bg-slate-800/50 border border-slate-600 rounded-lg px-4 py-3">
+                    <div key={property.name} className="kai-node-optional-card kai-node-optional-card--with-action-rail">
                       {fieldComponent}
                       <button
                         type="button"
                         onClick={() => removeOptionalField(property.name)}
-                        className="absolute top-3 right-4 text-slate-400 hover:text-red-400 transition-colors"
+                        className="kai-node-optional-remove kai-node-optional-remove--rail"
+                        aria-label={`Remove ${property.displayName}`}
                         title={`Remove ${property.displayName}`}
                       >
                         <X size={16} />
@@ -471,7 +513,7 @@ export default function GenericNodeForm({
                     className={
                       property.type === "title"
                         ? "col-span-2 pt-3 pb-1"
-                        : "col-span-2 bg-slate-800/50 border border-slate-600 rounded-lg px-4 py-3"
+                        : "col-span-2 rounded-lg border border-[var(--kai-navigation-border)] bg-[var(--kai-overlay-surface)] px-4 py-3"
                     }
                   >
                     {fieldComponent}
@@ -481,25 +523,25 @@ export default function GenericNodeForm({
 
               {/* Add Option Dropdown */}
               {getHiddenOptionalProperties(activeTab).length > 0 && (
-                <div className="col-span-2 mt-4 border-t border-slate-600 pt-4">
+                <div className="col-span-2 mt-3 border-t border-[var(--kai-navigation-border)] pt-4">
                   <div className="relative" ref={dropdownRef}>
                     <button
                       type="button"
                       onClick={() => setOptionDropdownOpen(!optionDropdownOpen)}
-                      className="w-full flex items-center justify-between bg-slate-700/50 border border-dashed border-slate-500 rounded-lg px-4 py-2.5 text-slate-300 cursor-pointer hover:bg-slate-600/50 hover:border-slate-400 hover:text-white transition-all duration-200 group"
+                      className="group flex w-full cursor-pointer items-center justify-between rounded-lg border border-dashed border-[var(--kai-config-dashed-border)] bg-[var(--kai-surface-selected)] px-4 py-2.5 text-[var(--kai-text-secondary)] transition-colors hover:border-[var(--kai-config-dashed-border-hover)] hover:bg-[var(--kai-border-dialog)] hover:text-[var(--kai-text)]"
                     >
                       <span className="flex items-center gap-2 text-sm font-medium">
-                        <Plus size={16} className="text-slate-400 group-hover:text-blue-400 transition-colors duration-200" />
+                        <Plus size={16} className="text-[var(--kai-text-muted)] transition-colors group-hover:text-[var(--kai-text)]" />
                         Add Option
                       </span>
                       <ChevronDown
                         size={16}
-                        className={`text-slate-400 group-hover:text-white transition-all duration-200 ${optionDropdownOpen ? "rotate-180" : ""}`}
+                        className={`text-[var(--kai-text-muted)] transition-all duration-200 group-hover:text-[var(--kai-text)] ${optionDropdownOpen ? "rotate-180" : ""}`}
                       />
                     </button>
 
                     {optionDropdownOpen && (
-                      <div className="absolute z-50 mt-1 left-0 right-0 bg-slate-900 border border-slate-700 rounded-lg shadow-lg shadow-black/40 overflow-hidden">
+                      <div className="kai-node-field-menu absolute left-0 right-0 z-50 mt-1">
                         {getHiddenOptionalProperties(activeTab).map((property: NodeProperty) => (
                           <button
                             key={property.name}
@@ -508,9 +550,9 @@ export default function GenericNodeForm({
                               addOptionalField(property.name);
                               setOptionDropdownOpen(false);
                             }}
-                            className="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-slate-300 hover:bg-blue-500/20 hover:text-blue-300 transition-colors duration-150 text-left group"
+                            className="group flex w-full items-center gap-3 px-3 py-2.5 text-left text-sm text-[var(--kai-text-secondary)] transition-colors duration-150 hover:bg-[var(--kai-config-menu-hover-bg)] hover:text-[var(--kai-text)]"
                           >
-                            <Plus size={14} className="text-slate-500 group-hover:text-blue-300 flex-shrink-0" />
+                            <Plus size={14} className="flex-shrink-0 text-[var(--kai-text-muted)] group-hover:text-[var(--kai-text-secondary)]" />
                             {property.displayName}
                           </button>
                         ))}

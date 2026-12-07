@@ -175,6 +175,8 @@ export interface WorkflowExecutionResult {
   executed_nodes?: string[];
   session_id?: string;
   node_outputs?: Record<string, any>;
+  node_statuses?: Record<string, 'pending' | 'success' | 'failed'>;
+  edge_statuses?: Record<string, 'pending' | 'success' | 'failed'>;
 }
 
 export interface WorkflowExecution {
@@ -182,6 +184,7 @@ export interface WorkflowExecution {
   workflow_id: string;
   input_text: string;
   result: WorkflowExecutionResult;
+  outputs?: WorkflowExecutionResult;
   started_at: string;
   completed_at?: string;
   status: 'completed' | 'failed' | 'running' | 'pending' | 'cancelled';
@@ -205,6 +208,7 @@ export interface NodeOutput {
   displayName?: string;
   type: string;
   description?: string;
+  is_connection?: boolean;
   direction?: Position;
 }
 
@@ -302,14 +306,13 @@ export interface CredentialWorkflowUsageResponse {
   workflows: CredentialWorkflowUsageItem[];
 }
 
-// Variables types (for future implementation)
+// Account-level workflow variables
 export interface Variable {
   id: string;
   name: string;
   value: string;
-  type: string; // enum değil, string olmalı
-  description?: string;
-  user_id: string;
+  type: string | null;
+  workflow_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -317,8 +320,8 @@ export interface Variable {
 export interface VariableCreateRequest {
   name: string;
   value: string;
-  type: string; // enum değil, string olmalı
-  description?: string;
+  type?: "static";
+  workflow_id?: string | null;
 }
 
 // Template types (for future implementation)
@@ -421,6 +424,7 @@ export interface ChatMessageInput {
 // Webhook execution event types
 export interface ExecutionEvent {
   type: "node_start" | "node_end" | "node_status" | "complete" | "workflow_complete" | "error" | "token";
+  sequence?: number;
   node_id?: string;
   output?: any;
   result?: any;
