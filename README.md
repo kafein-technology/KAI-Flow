@@ -89,8 +89,8 @@ approved model root read-only and follow the
 
 **Prerequisites**
 
-* **Python** 3.11
-* **Node.js** ≥ 18.15
+* **Python** 3.13.18
+* **Node.js** = 22.24.0
 
 
 ### Step 1 — Configure Environment Variables
@@ -123,7 +123,7 @@ pip install -r backend/requirements.txt
 #### Option B — Conda
 
 ```bash
-conda create -n kai-flow python=3.11 -y
+conda create -n kai-flow python=3.13.18 -y
 conda activate kai-flow
 pip install -r backend/requirements.txt
 ```
@@ -218,7 +218,7 @@ Create the folder: `.vscode/` at the repository root and add `launch.json`:
 
 ```
 KAI-Flow/
-├─ backend/                 # FastAPI Backend (Python 3.11)
+├─ backend/                 # FastAPI Backend (Python 3.13)
 │  ├─ app/
 │  │  ├─ api/               # REST API endpoints
 │  │  ├─ auth/              # Authentication logic
@@ -267,8 +267,8 @@ KAI-Flow/
 
 ## ✨ App Overview (What you can build)
 
-* **Visual Workflow Builder**: Drag-and-drop interface powered by XYFlow 12 for creating AI agents and chains.
-* **Modern Tech Stack**: React 19.1, React Router 7, Vite 6.3, Tailwind 4.1, DaisyUI 5 (Frontend) + FastAPI 0.116, LangChain 0.3, LangGraph 0.6 (Backend).
+* **Visual Workflow Builder**: Drag-and-drop interface powered by XYFlow 13 for creating AI agents and chains.
+* **Modern Tech Stack**: React 19.3, React Router 8, Vite 8.4, Tailwind 4.3, DaisyUI 5 (Frontend) + FastAPI 0.167, LangChain 1.6, LangGraph 1.3 (Backend).
 * **AI/ML Framework**: Integrated LangChain, LangGraph, and LangSmith for building and debugging complex agent flows.
 * **Vector Database**: PostgreSQL with pgvector for embedding storage and semantic search.
 * **Node Types**: LLMs, Agents, Tools (Web Search, Code Execution), Memory, Embeddings, Vector Stores, Document Loaders, Text Splitters, Triggers.

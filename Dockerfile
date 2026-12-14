@@ -1,4 +1,4 @@
-FROM python:3.11
+FROM python:3.13.18
 
 WORKDIR /app
 
@@ -12,7 +12,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 
 # Gerekli Python paketlerini kopyala ve yükle
 COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && ln -sf ../../playwright/driver/node /usr/local/lib/python3.13/site-packages/patchright/driver/node
 
 # Uygulama kodunu kopyala
 COPY backend .

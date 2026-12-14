@@ -1,8 +1,8 @@
 # KAI-Flow Backend - Enterprise AI Workflow Orchestration Platform
 
-[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104+-green.svg)](https://fastapi.tiangolo.com)
-[![LangChain](https://img.shields.io/badge/LangChain-0.1+-purple.svg)](https://langchain.com)
+[![Python](https://img.shields.io/badge/Python-3.13.18-blue.svg)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.167.0-green.svg)](https://fastapi.tiangolo.com)
+[![LangChain](https://img.shields.io/badge/LangChain-1.6.0-purple.svg)](https://langchain.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-blue.svg)](https://postgresql.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-blue.svg)](https://docker.com)
 
@@ -1280,19 +1280,21 @@ volumes:
 
 ```dockerfile
 # Dockerfile
-FROM python:3.11-slim
+FROM python:3.13.18
 
 WORKDIR /app
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    curl \
+RUN echo 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' > /etc/apt/sources.list.d/trixie-backports.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends -t trixie-backports curl libcurl3t64-gnutls \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && ln -sf ../../playwright/driver/node /usr/local/lib/python3.13/site-packages/patchright/driver/node
 
 # Copy application code
 COPY . .

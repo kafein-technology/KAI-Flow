@@ -41,7 +41,6 @@ RUN npm install -g serve
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/public/config.js ./dist/config.js
 COPY config/api-paths.mjs ./config/api-paths.mjs
-COPY config/legacy-widget.mjs ./config/legacy-widget.mjs
 COPY runtime-config.mjs ./runtime-config.mjs
 
 # Copy entrypoint script for runtime config generation

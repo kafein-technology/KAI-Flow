@@ -17,7 +17,7 @@
         "id": "KafkaConsumer__b5148bd3-fd7a-4383-b77c-c06fd759f50f",
         "data": {
           "name": "kafka_consumer_trigger",
-          "topic": "ai-column-review-request",
+          "topic": "Kai-Flow-request",
           "group_id": "kai-flow-test-group",
           "credential": "f94f7bc2-341d-496c-97d0-6b481d88bdf3",
           "only_message": true,
@@ -150,7 +150,7 @@
         "id": "KafkaProducer__c7ab3201-9ec9-4bc2-826f-60ac44d76866",
         "data": {
           "name": "kafka_producer_2",
-          "topic": "ai-column-review-response",
+          "topic": "Kai-Flow-response",
           "message": "${{code_node_1}}",
           "credential": "f94f7bc2-341d-496c-97d0-6b481d88bdf3",
           "json_encode": false,
@@ -221,7 +221,7 @@
         "id": "KafkaProducer__6b2a5d7c-e52d-4c71-af9a-b25cf1e441f0",
         "data": {
           "name": "kafka_producer_1",
-          "topic": "ai-column-review-response",
+          "topic": "Kai-Flow-response",
           "message": "${{code_node_3}}",
           "credential": "f94f7bc2-341d-496c-97d0-6b481d88bdf3",
           "json_encode": false,
@@ -254,7 +254,7 @@
         "id": "KafkaProducer__d91922e8-8a6a-478c-9d70-a1550505a0f4",
         "data": {
           "name": "kafka_producer",
-          "topic": "ai-column-review-response",
+          "topic": "Kai-Flow-response",
           "message": "${{code_node_9}}",
           "credential": "f94f7bc2-341d-496c-97d0-6b481d88bdf3",
           "json_encode": false,
