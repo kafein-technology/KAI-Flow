@@ -137,8 +137,8 @@ KAI‑Flow is a dual‑stack app:
 
 ### Prerequisites
 
-* **Python** = 3.11
-* **Node.js** ≥ 18.15 (Vite)
+* **Python** = 3.13.18
+* **Node.js** = 22.24.0 (Vite)
 * **Docker** & **Docker Compose**
 
 ---

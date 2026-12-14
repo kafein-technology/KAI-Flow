@@ -1,4 +1,4 @@
-import type { NodeMetadata } from '../../../../client/app/types/api'
+import type { NodeMetadata } from '../../types/api'
 
 export interface NodeInput {
   name: string;
