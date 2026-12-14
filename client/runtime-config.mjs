@@ -1,13 +1,11 @@
 import { writeFileSync } from 'node:fs';
 import { resolveApiPaths } from './config/api-paths.mjs';
-import { legacyBrowserApiGlobals } from './config/legacy-widget.mjs';
 
 const paths = resolveApiPaths(process.env);
 const values = {
   VITE_BASE_PATH: process.env.VITE_BASE_PATH || '/kai',
   VITE_API_BASE_URL: process.env.VITE_API_BASE_URL ?? '//localhost:8000',
   API_PREFIX: paths.API_PREFIX,
-  ...legacyBrowserApiGlobals(paths.API_PREFIX),
   VITE_KEYCLOAK_URL: process.env.VITE_KEYCLOAK_URL || '',
   VITE_KEYCLOAK_CLIENT_ID: process.env.VITE_KEYCLOAK_CLIENT_ID || '',
   VITE_KEYCLOAK_REALM: process.env.VITE_KEYCLOAK_REALM || '',

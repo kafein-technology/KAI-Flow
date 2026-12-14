@@ -4,7 +4,6 @@ import { defineConfig, loadEnv } from "vite";
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveApiPaths, legacyApiProxyPrefixes } from './config/api-paths.mjs';
-import { legacyBrowserApiGlobals } from './config/legacy-widget.mjs';
 
 export default defineConfig(({ mode }) => {
   const env = {
@@ -22,7 +21,6 @@ export default defineConfig(({ mode }) => {
     ...Object.fromEntries(Object.entries(env).filter(([key]) =>
       !/^VITE_(?:EXTERNAL_API_|API_START$|API_VERSION)/.test(key))),
     API_PREFIX: apiPaths.API_PREFIX,
-    ...legacyBrowserApiGlobals(apiPaths.API_PREFIX),
   };
   const runtimeSource = source + '\n' + Object.entries(overrides)
     .filter(([key, value]) => (key === 'API_PREFIX' || key.startsWith('VITE_')) && value !== undefined)
