@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Formik, Form, Field, ErrorMessage } from "formik";
 import { Check, Loader2, X as XIcon, Zap } from "lucide-react";
 import { resolveIconPath } from "~/lib/iconUtils";
-import type { ServiceDefinition, ServiceField } from "~/types/credentials";
+import { SMTP_PROVIDER_DEFAULTS, type ServiceDefinition, type ServiceField } from "~/types/credentials";
 import CredentialPasswordField from "./CredentialPasswordField";
 import CredentialModelCombobox from "./CredentialModelCombobox";
 
@@ -91,6 +91,15 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
       }
     });
 
+    if (service.id === "smtp") {
+      if (values.authentication === "password" && values.security === "none") {
+        errors.security = "Select STARTTLS or TLS to use a password.";
+      }
+      if (values.authentication === "oauth2" && values.host?.toLowerCase() !== "smtp.gmail.com") {
+        errors.host = "Google OAuth2 requires smtp.gmail.com.";
+      }
+    }
+
     return errors;
   };
 
@@ -106,7 +115,7 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
     service.fields.forEach((field) => {
       if (values[field.name] === undefined) {
         if (field.default !== undefined) values[field.name] = field.default;
-        else if (service.id === "decision_model") values[field.name] = "";
+        else if (service.id === "decision_model" || service.id === "smtp") values[field.name] = "";
       }
     });
 
@@ -115,6 +124,19 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
       if (values.endpoint_type === "decisions") values.endpoint_type = "/api/alpha/decisions";
       if (values.endpoint_type === "") values.endpoint_type = "custom";
     }
+    if (service.id === "smtp") {
+      const provider = values.provider || "custom";
+      if (provider !== "custom" && SMTP_PROVIDER_DEFAULTS[provider]) {
+        values.host = initialValues.host ?? SMTP_PROVIDER_DEFAULTS[provider].host;
+        values.security = values.security === "tls" ? "tls" : "starttls";
+        values.port = initialValues.port ?? (values.security === "tls" ? "465" : "587");
+      }
+      if (initialValues.authentication === undefined) {
+        values.authentication = provider === "custom"
+          ? (values.username || values.password ? "password" : "none")
+          : "oauth2";
+      }
+    }
 
     return values;
   }, [initialValues, service]);
@@ -122,7 +144,7 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
   const renderField = (
     field: ServiceField,
     values: Record<string, any>,
-    setValue?: (name: string, value: any) => void,
+    setValues: (next: Record<string, unknown>) => void,
   ) => {
     const commonProps = {
       name: field.name,
@@ -152,27 +174,53 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
           />
         );
 
-      case "select":
+      case "select": {
+        const isEndpoint = service.id === "decision_model" && field.name === "endpoint_type";
+        const isSmtp = service.id === "smtp";
+        const options = field.options?.filter((option) => {
+          if (!isSmtp) return true;
+          if (field.name === "security" && values.provider === "google") return option.value !== "none";
+          if (field.name === "authentication") {
+            return values.provider === "google" ? option.value !== "none" : option.value !== "oauth2";
+          }
+          return true;
+        });
+
+        const changeSelection = (event: React.ChangeEvent<HTMLSelectElement>) => {
+          const value = event.target.value;
+          const next = { ...values, [field.name]: value };
+          setTestState("idle");
+          setTestMessage("");
+          if (isEndpoint) {
+            next.model_name = "";
+          } else if (field.name === "security") {
+            if (values.provider === "google") next.port = value === "tls" ? "465" : "587";
+          } else {
+            if (field.name === "provider") {
+              Object.assign(next, SMTP_PROVIDER_DEFAULTS[value], { username: "" });
+            }
+            // Do not carry secrets across providers or authentication methods.
+            Object.assign(next, { password: "", client_id: "", client_secret: "", refresh_token: "" });
+          }
+          setValues(next);
+        };
+
         return (
           <Field
             as="select"
             name={field.name}
-            {...(service.id === "decision_model" && field.name === "endpoint_type" ? {
-              onChange: (event: React.ChangeEvent<HTMLSelectElement>) => {
-                setValue?.("endpoint_type", event.target.value);
-                setValue?.("model_name", "");
-              },
-            } : {})}
+            {...(isEndpoint || isSmtp ? { onChange: changeSelection } : {})}
             className="select select-bordered w-full cursor-pointer rounded-lg border border-[var(--kai-control-border)] bg-[var(--kai-surface-control)] text-zinc-100 focus:border-[var(--kai-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--kai-accent)]/20"
           >
-            {!(service.id === "decision_model" && field.name === "endpoint_type") && <option value="">Select {field.label}</option>}
-            {field.options?.map((option) => (
+            {!isEndpoint && !isSmtp && <option value="">Select {field.label}</option>}
+            {options?.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
               </option>
             ))}
           </Field>
         );
+      }
 
       case "password":
         return (
@@ -203,7 +251,7 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
   const renderServiceField = (
     field: ServiceField,
     values: Record<string, any>,
-    setValue?: (name: string, value: any) => void,
+    setValues: (next: Record<string, unknown>) => void,
   ) => {
     if (!isFieldVisible(field, values)) return null;
     return (
@@ -214,7 +262,7 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
             {field.required && <span className="text-red-500 ml-1">*</span>}
           </label>
         )}
-        {renderField(field, values, setValue)}
+        {renderField(field, values, setValues)}
         {field.description && <p className="mt-1 text-xs text-zinc-400">{field.description}</p>}
         <ErrorMessage name={field.name} component="p" className="text-red-500 text-sm mt-1" />
       </div>
@@ -260,9 +308,9 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
         onSubmit={onSubmit}
         enableReinitialize
       >
-        {({ values, errors, touched, handleChange, handleBlur, setFieldValue }) => (
+        {({ values, setValues }) => (
           <Form className="space-y-6">
-            {service.id === "decision_model" && renderServiceField(service.fields[0], values, setFieldValue)}
+            {service.id === "decision_model" && renderServiceField(service.fields[0], values, setValues)}
             {/* Credential Name */}
             <div className="space-y-2">
               <label className="block text-sm font-medium text-zinc-200">
@@ -283,7 +331,7 @@ const DynamicCredentialForm: React.FC<DynamicCredentialFormProps> = ({
 
             {service.fields
               .filter((field) => service.id !== "decision_model" || field.name !== "endpoint_type")
-              .map((field) => renderServiceField(field, values, setFieldValue))}
+              .map((field) => renderServiceField(field, values, setValues))}
 
             {/* Test result message */}
             {testMessage && testState !== "loading" && (
