@@ -416,6 +416,8 @@ class ScraplingToolNode(ProviderNode):
         value = (raw_url or "").strip()
         if not value:
             raise ValueError("A URL is required (runtime url or node Default URL).")
+        if "\x00" in value:
+            raise ValueError("URL must not contain a null character.")
         parsed = urlsplit(value)
         if parsed.scheme.lower() not in {"http", "https"}:
             raise ValueError("Only http:// and https:// URLs are supported.")

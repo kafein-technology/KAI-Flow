@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
+
+from jinja2 import Environment, TemplateSyntaxError, nodes
+
+_template_parser = Environment()
 
 CREDENTIAL_FIELD_NAMES = [
     "credential_id",
@@ -13,10 +18,70 @@ CREDENTIAL_FIELD_NAMES = [
 ]
 
 
+class InlineAPIKeyError(ValueError):
+    """An export would expose a key or silently break a node by dropping it."""
+
+
+def _is_key_reference(value: str) -> bool:
+    """Parse the two workflow template syntaxes without rendering user input."""
+    source = value.strip().replace("${{", "{{")
+    if not source.startswith("{{") or not source.endswith("}}") or "{#" in source or "{%" in source:
+        return False
+    try:
+        tree = _template_parser.parse(source)
+    except TemplateSyntaxError:
+        return False
+    if not tree.find(nodes.Name) or tree.find(nodes.TemplateData):
+        return False
+
+    # Literal lookup names are safe. Never export an inline secret in a fallback.
+    lookups = {item.arg for item in tree.find_all(nodes.Getitem)}
+    for call in tree.find_all(nodes.Call):
+        if isinstance(call.node, nodes.Getattr) and call.node.attr == "get" and call.args:
+            lookups.add(call.args[0])
+    return all(
+        literal in lookups or not isinstance(literal.value, str) or not literal.value
+        for literal in tree.find_all(nodes.Const)
+    )
+
+
+def _remove_legacy_key(node: dict) -> None:
+    # OpenAICompatibleNode resolves its key through credential_id.
+    if node.get("type") == "OpenAICompatibleNode":
+        data = node.get("data", {})
+        value = data.get("tavily_api_key")
+        if isinstance(value, str) and value and not _is_key_reference(value):
+            data.pop("tavily_api_key")
+
+
+def _check_export_keys(data: Any, in_key: bool = False) -> None:
+    if isinstance(data, dict):
+        for field, value in data.items():
+            name = field.lower()
+            _check_export_keys(value, in_key or name == "api_key" or name.endswith("_api_key"))
+    elif isinstance(data, list):
+        for item in data:
+            _check_export_keys(item, in_key)
+    elif in_key and isinstance(data, str) and data.strip() and not _is_key_reference(data):
+        raise InlineAPIKeyError(
+            "Replace the inline API key with a credential or a workflow variable before exporting."
+        )
+
+
+def flow_data_for_export(flow_data: Optional[dict]) -> dict:
+    """Prepare an independent export without altering the stored workflow."""
+    exported = deepcopy(flow_data or {})
+    for node in exported.get("nodes", []):
+        _remove_legacy_key(node)
+    _check_export_keys(exported)
+    return exported
+
+
 def map_credentials_in_flow_data(flow_data: dict, uuid_mapping: Dict[str, str]) -> None:
     """Replace exported credential UUIDs with mapped IDs in flow node data."""
     for node in flow_data.get("nodes", []):
         node_data = node.get("data", {})
+        _remove_legacy_key(node)
         for field_name in CREDENTIAL_FIELD_NAMES:
             cred_val = node_data.get(field_name)
             if cred_val and isinstance(cred_val, str) and cred_val in uuid_mapping:

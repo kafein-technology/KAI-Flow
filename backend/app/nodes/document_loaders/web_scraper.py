@@ -653,6 +653,7 @@ class WebScraperNode(ProcessorNode):
         
         # Setup HTTP session with retry strategy
         session = requests.Session()
+        cookies_by_host = {}
         retry_strategy = Retry(
             total=retry_attempts,
             backoff_factor=1,
@@ -681,6 +682,8 @@ class WebScraperNode(ProcessorNode):
         # Process each URL
         for i, url in enumerate(all_urls, 1):
             try:
+                if "\x00" in url:
+                    raise ValueError("URL must not contain a null character.")
                 # Fix URL scheme if missing
                 if not url.startswith(('http://', 'https://')):
                     url = f'https://{url}'
@@ -688,7 +691,9 @@ class WebScraperNode(ProcessorNode):
                 
                 logger.info(f"[{i}/{len(all_urls)}] Scraping: {url}")
                 
-                # Make HTTP request to fetch the page
+                # Preserve logins across pages while isolating unrelated hosts.
+                host = urlparse(url).hostname
+                session.cookies = cookies_by_host.setdefault(host, requests.cookies.RequestsCookieJar())
                 response = session.get(url, timeout=timeout_seconds)
                 response.raise_for_status()
                 
@@ -729,6 +734,7 @@ class WebScraperNode(ProcessorNode):
                 failed_scrapes += 1
                 continue
         
+        session.close()
         # Log summary
         logger.info(f"Scraping complete: {successful_scrapes} successful, {failed_scrapes} failed")
         

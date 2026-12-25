@@ -19,7 +19,11 @@ from app.models.workflow import Workflow
 from app.models.user_credential import UserCredential
 from app.models.user import User
 from app.auth.dependencies import get_current_user
-from scripts.workflow_bundle_utils import collect_missing_error_workflow_warnings
+from scripts.workflow_bundle_utils import (
+    InlineAPIKeyError,
+    collect_missing_error_workflow_warnings,
+    flow_data_for_export,
+)
 
 
 router = APIRouter(prefix="/export", tags=["export"])
@@ -135,7 +139,10 @@ async def export_workflows(
         if not workflow:
             continue
         
-        flow_data = dict(workflow.flow_data) if workflow.flow_data else {}
+        try:
+            flow_data = flow_data_for_export(workflow.flow_data)
+        except InlineAPIKeyError as exc:
+            raise HTTPException(status_code=400, detail=f"{workflow.name} — {exc}") from exc
         
         # Find credentials in nodes
         # Check all known credential field names used by different node types:
