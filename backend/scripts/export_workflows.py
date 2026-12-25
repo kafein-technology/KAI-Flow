@@ -52,7 +52,9 @@ from sqlalchemy import select
 
 from scripts.workflow_bundle_utils import (
     CREDENTIAL_FIELD_NAMES,
+    InlineAPIKeyError,
     collect_missing_error_workflow_warnings,
+    flow_data_for_export,
 )
 
 
@@ -153,9 +155,15 @@ async def export_workflows(
         
         logger.info(f"Exporting {len(workflows_to_export)} workflow(s)...")
         
+        # Validate the whole batch before writing any flow files.
+        prepared = []
         for workflow in workflows_to_export:
-            # Keep flow_data as-is (don't modify credential_id)
-            flow_data = dict(workflow.flow_data) if workflow.flow_data else {}
+            try:
+                prepared.append((workflow, flow_data_for_export(workflow.flow_data)))
+            except InlineAPIKeyError as exc:
+                raise InlineAPIKeyError(f"{workflow.name} — {exc}") from exc
+
+        for workflow, flow_data in prepared:
             
             for node in flow_data.get("nodes", []):
                 node_data = node.get("data", {})
@@ -182,7 +190,6 @@ async def export_workflows(
                         except Exception as e:
                             logger.warning(f"Could not process credential {cred_id}: {e}")
             
-            # Save flow file (unchanged - keeps credential_id as-is)
             safe_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in workflow.name.lower())[:50]
             flow_file = f"flows/{safe_name}.json"
             (output_path / flow_file).write_text(
@@ -277,12 +284,15 @@ def main():
     if args.ids:
         workflow_ids = [wid.strip() for wid in args.ids.split(",") if wid.strip()]
     
-    asyncio.run(export_workflows(
-        workflow_ids=workflow_ids,
-        user_email=args.user_email,
-        output_dir=args.output,
-        export_name=args.name
-    ))
+    try:
+        asyncio.run(export_workflows(
+            workflow_ids=workflow_ids,
+            user_email=args.user_email,
+            output_dir=args.output,
+            export_name=args.name
+        ))
+    except InlineAPIKeyError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

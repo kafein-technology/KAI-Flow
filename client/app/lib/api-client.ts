@@ -155,6 +155,12 @@ class ApiClient {
                     }
                 }
 
+                // The workflow ZIP request receives JSON validation errors as blobs.
+                const response = error.response;
+                if (originalRequest?.url === API_ENDPOINTS.EXPORT.WORKFLOWS &&
+                    response?.data instanceof Blob && response.data.type.includes('application/json')) {
+                    response.data = await response.data.text().then(JSON.parse).catch(() => response.data);
+                }
                 return Promise.reject(this.handleError(error));
             }
         );
